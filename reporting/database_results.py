@@ -365,4 +365,7 @@ def build_data(database, month, manual_metrics_dir=None, required_manual=METRIC_
     data['terminalReuse'] = read_terminal_reuse(month)
     data['dataAudit']['terminal_reuse_source'] = (data['terminalReuse'] or {}).get('sources')
     data['dataAudit']['terminal_reuse_run'] = (data['terminalReuse'] or {}).get('metric_run_id')
+    from reporting.after_sales_complaint_data import read_after_sales_complaint
+    data['afterSalesComplaint'] = read_after_sales_complaint(month)
+    data['dataAudit']['after_sales_complaint_run'] = (data['afterSalesComplaint'] or {}).get('metric_run_id')
     return data

@@ -181,3 +181,16 @@ python3 reporting/export_complaint_results.py \
 若 `python3` 不可用，改用 `python` 执行本技能中的 Python 命令（包括安装依赖命令）；先确认该命令对应 Python 3.10 及以上且已安装项目依赖。Windows 已提供的 `py -3.11` 示例可保留。
 
 停复机新增2页只读取数据库已计算结果，不在绘图层计算原始工单。四环节为受理、资源查询、配置激活、报结；首页面为互联网和VPN，次页为传输；8月基准和环比暂空，不显示环比，图片脚注原文保留。省级终端模板替换27～28页，地市仍为独立12～13页。
+
+
+## 售后投诉处理情况
+
+业务支撑章节追加“售后投诉处理情况”页（完整月报第36页）。读取 `after_sales_complaint_audit` 中目标自然月最新成功计算批次及对应 `result_after_sales_complaint` 结果口径，不在绘图时重算。先运行 `calculate-after-sales-complaint-metrics`。本页只展示平均时长、分等级时长、逐单SLA超时及完成建议原因TOP5，暂不展示万投比。
+
+单页导出：
+
+```bash
+python reporting/build_internet_line_ppt.py --month 2026-09 --section 售后投诉处理情况 --output outputs/monthly_report/售后投诉处理情况_2026-09.pptx
+```
+
+`--section 业务支撑情况` 同样包含此页。该页无结果时整份报告标记待计算，单页导出会提示先算数。

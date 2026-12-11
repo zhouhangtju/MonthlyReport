@@ -2,6 +2,7 @@
 """线上生成终端回收率汇总表，重复关联单据号保留首次记录。"""
 
 import argparse
+import json
 import re
 from collections import Counter, defaultdict
 from copy import copy
@@ -18,7 +19,7 @@ from openpyxl.utils import get_column_letter
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_INPUT_DIR = Path(r"D:\edge_download")
-DEFAULT_OUTPUT_DIR = SCRIPT_DIR.parents[1] / "outputs"
+DEFAULT_OUTPUT_DIR = SCRIPT_DIR.parents[1] / "outputs" / "terminal_recovery_online"
 MATERIAL_NAME_SOURCE_FILE = SCRIPT_DIR / "物料名称表.xlsx"
 
 PROVINCE_MATERIAL_SOURCE_FILE = Path("全省物资基准库.xlsx")
@@ -77,6 +78,50 @@ CITIES = (
     "嘉兴",
     "绍兴",
 )
+
+CITY_SCOPE_AUDIT_SHEET = "地市范围剔除记录"
+CITY_SCOPE_AUDIT_HEADERS = (
+    "源文件", "源工作表", "源行号", "地市字段", "原始地市",
+    "校验地市", "标准化地市", "剔除原因", "原始数据JSON",
+)
+
+
+def record_city_scope_exclusion(workbook, source_file, source_ws, source_row,
+                                city_column_name, checked_city, normalized_city):
+    if CITY_SCOPE_AUDIT_SHEET not in workbook.sheetnames:
+        audit = workbook.create_sheet(CITY_SCOPE_AUDIT_SHEET)
+        audit.append(CITY_SCOPE_AUDIT_HEADERS)
+        audit.freeze_panes = "A2"
+    audit = workbook[CITY_SCOPE_AUDIT_SHEET]
+    headers = [cell.value for cell in source_ws[1]]
+    values = [cell.value for cell in source_row]
+    original_city = values[headers.index(city_column_name)]
+    reason = "地市不属于浙江11地市" if not is_blank(checked_city) else "地市为空，无法归属浙江11地市"
+    # Parallel header/value arrays preserve duplicate or blank original headers.
+    original = {"表头": headers, "数据": values}
+    audit.append([
+        Path(source_file).name, source_ws.title, source_row[0].row,
+        city_column_name, original_city, checked_city, normalized_city, reason,
+        json.dumps(original, ensure_ascii=False, default=str),
+    ])
+
+
+def write_city_scope_audit(workbook, output_file):
+    records = []
+    if CITY_SCOPE_AUDIT_SHEET in workbook.sheetnames:
+        rows = workbook[CITY_SCOPE_AUDIT_SHEET].iter_rows(values_only=True)
+        headers = next(rows)
+        records = [dict(zip(headers, row)) for row in rows]
+    audit_file = Path(output_file).with_suffix(".city_scope_exclusions.json")
+    payload = {
+        "rule": "地市标准化及备用字段补齐后，仅保留浙江11地市",
+        "allowed_cities": list(CITIES),
+        "excluded_count": len(records),
+        "by_source": dict(Counter(row["源文件"] for row in records)),
+        "records": records,
+    }
+    audit_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    return audit_file, payload
 
 CITY_SUMMARY_HEADERS = (
     "地市",
@@ -542,21 +587,25 @@ def write_filtered_sheet(
                 ].value
 
         # 数据写入目标表时立即清洗地市，确保保存后的sheet只保留标准地市名。
+        city_out_of_scope = False
         if source_row[0].row > 1:
             for city_column_name, city_column_index in city_column_indexes.items():
                 city_cell = target_ws.cell(target_row, city_column_index)
-                if is_blank(city_cell.value):
-                    continue
-
-                original_city = str(city_cell.value).strip()
+                original_city = "" if is_blank(city_cell.value) else str(city_cell.value).strip()
                 normalized_city = normalize_city(original_city)
                 if normalized_city not in CITIES:
-                    source_wb.close()
-                    raise ValueError(
-                        f"{source_file} 第 {source_row[0].row} 行的"
-                        f"{city_column_name}无法识别：{original_city}"
+                    record_city_scope_exclusion(
+                        summary_wb, source_file, source_ws, source_row,
+                        city_column_name, original_city, normalized_city,
                     )
+                    city_out_of_scope = True
+                    break
                 city_cell.value = normalized_city
+
+        if city_out_of_scope:
+            target_ws.delete_rows(target_row)
+            excluded_count += 1
+            continue
 
         source_height = source_ws.row_dimensions[source_row[0].row].height
         if source_height is not None:
@@ -851,10 +900,13 @@ def build_workbook(
         sheet_index=4,
         filter_column=OPERATION_TYPE_COLUMN,
         remove_blank=True,
+        city_columns=(CITY_COLUMN,),
     )
     removal_summary_counts = build_removal_summary_sheet(summary_wb)
     city_summary_count = build_city_recovery_summary_sheet(summary_wb)
 
+    audit_file, audit = write_city_scope_audit(summary_wb, output_file)
+    print(f"地市范围校验完成，剔除 {audit['excluded_count']} 条，记录：{audit_file}", flush=True)
     summary_wb.save(output_file)
     summary_wb.close()
     return (
@@ -1470,6 +1522,10 @@ def export(start_date, end_date, input_dir=DEFAULT_INPUT_DIR, output_dir=DEFAULT
     build_workbook(month, *sources, material_name_source_file=material,
                    province_material_source_file=baseline, output_file=output_file)
     stats = update_return_device_sheet(output_file, output_file)
+    audit_file = output_file.with_suffix(".city_scope_exclusions.json")
+    audit = json.loads(audit_file.read_text(encoding="utf-8"))
+    stats["city_scope_excluded_count"] = audit["excluded_count"]
+    stats["city_scope_audit_file"] = str(audit_file.resolve())
     return output_file, stats
 
 def export_database(start_date, end_date, database, output_dir=DEFAULT_OUTPUT_DIR, mode="both", district_map=None):
@@ -1495,8 +1551,21 @@ def export_database(start_date, end_date, database, output_dir=DEFAULT_OUTPUT_DI
         print("源快照恢复完成，正在运行原汇总算法……", flush=True)
         target_dir = output_dir if mode in {"file", "both"} else Path(directory) / "report"
         output_file, stats = export(start_date, end_date, source_dir, target_dir)
+        # Database-only mode also retains exclusions after its temporary workbook
+        # is removed. File/both modes already write into the persistent directory.
+        if mode == "database":
+            import shutil
+            output_dir = Path(output_dir)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            audit_file = output_dir / Path(stats["city_scope_audit_file"]).name
+            shutil.copy2(stats["city_scope_audit_file"], audit_file)
+            stats["city_scope_audit_file"] = str(audit_file.resolve())
         source_runs = source_run_ids(database, snapshots)
         report = read_report(output_file, start_date, end_date, snapshots, source_runs)
+        report["city_scope_exclusions"] = {
+            "excluded_count": stats["city_scope_excluded_count"],
+            "audit_file": stats["city_scope_audit_file"],
+        }
         print("正在清洗区县并计算区县回收率……", flush=True)
         district_file = Path(target_dir) / f"终端回收区县结果_{start_date[:7]}.xlsx"
         district_args = (

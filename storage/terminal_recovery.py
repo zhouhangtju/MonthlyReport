@@ -63,22 +63,26 @@ def save_source(database, code, source, start, end, etl_run_id):
                 (
                     snapshot_id, code, start, end, etl_run_id,
                     datetime.now().isoformat(), source.name,
-                    hashlib.sha256(content).hexdigest(), ws.max_row, content,
+                    # Streaming workbooks may not contain a dimension/max_row.
+                    # Keep this provisional count and its final update inside
+                    # the same transaction as the ordered snapshot rows.
+                    hashlib.sha256(content).hexdigest(), 0, content,
                 ),
             )
+            row_count = 0
+            def snapshot_rows():
+                nonlocal row_count
+                for row_count, row in enumerate(ws.iter_rows(values_only=True), 1):
+                    yield (snapshot_id, row_count,
+                           json.dumps([encode_cell(v) for v in row], ensure_ascii=False))
             conn.executemany(
                 """INSERT INTO tr_source_row (
                        snapshot_id, source_row_number, cells_json
                    ) VALUES (?, ?, ?)""",
-                (
-                    (
-                        snapshot_id,
-                        number,
-                        json.dumps([encode_cell(v) for v in row], ensure_ascii=False),
-                    )
-                    for number, row in enumerate(ws.iter_rows(values_only=True), 1)
-                ),
+                snapshot_rows(),
             )
+            conn.execute('UPDATE tr_source_snapshot SET row_count=? WHERE snapshot_id=?',
+                         (row_count, snapshot_id))
     finally:
         wb.close()
     return snapshot_id

@@ -13,9 +13,10 @@ def export(directory, province, cities, metadata):
                          '地市': d.get('city', '全省'), '区县': d.get('county', ''),
                          '指标': r['metric_code'], '维度类型': r['dimension_type'],
                          '月份': d.get('month', metadata['month']), '产品': d.get('product', ''),
+                         '对比月份': d.get('comparison_month', ''),
                          '环节': d.get('stage', ''), '分子或数量': r['numerator'],
                          '分母': r['denominator'], '指标值': r['metric_value'],
-                         '状态': '数据缺失或分母为0' if r['metric_value'] is None else '已计算',
+                         '状态': d.get('calculation_status') or ('数据缺失或分母为0' if r['metric_value'] is None else '已计算'),
                          '其他维度': d})
         workbook(folder / f'{name}.xlsx', data)
     write(directory / '省级', '全省', [r for r in province if r['dimension'].get('city') in (None, '全省合计')])

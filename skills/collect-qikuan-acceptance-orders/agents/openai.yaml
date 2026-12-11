@@ -1,0 +1,4 @@
+interface:
+  display_name: "编排企宽受理明细取数"
+  short_description: "按起止时间分两批导出企宽受理明细，合并适配原撤退单算数并支持入库"
+  default_prompt: "使用 $collect-qikuan-acceptance-orders 获取指定周期的企宽全部受理明细，分两批合并并保存。"

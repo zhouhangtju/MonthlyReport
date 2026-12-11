@@ -1,4 +1,5 @@
 import argparse
+import json
 import shutil
 import sys
 import uuid
@@ -67,11 +68,18 @@ def run(start, end, root, today, collector=collect):
             clean_intermediate(report, district_map, district_file)
             split_intermediate(report)
             export_results(report, stage / "results", batch, start, end, district_report["rows"])
+            (evidence / "batch.json").write_text(
+                json.dumps({"batch_id": batch, "start_date": start, "end_date": end},
+                           ensure_ascii=False, indent=2), encoding="utf-8")
             moves = []
             try:
                 for folder in ("evidence", "results/省级", "results/地市", "results/区县"):
                     (root / folder).mkdir(parents=True, exist_ok=True)
-                    target = root / folder / batch
+                    target = root / folder / (end if folder == "evidence" else batch)
+                    if folder == "evidence" and target.exists():
+                        backup = stage / "previous_evidence"
+                        target.rename(backup)
+                        moves.append((backup, target))
                     (stage / folder).rename(target)
                     moves.append((target, stage / folder))
                 if (root / "raw").exists():

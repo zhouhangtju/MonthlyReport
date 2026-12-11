@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell import WriteOnlyCell
 
 FIELDS = json.loads(Path(__file__).with_name("material_fields.json").read_text(encoding="utf-8"))
 LEGACY = dict(zip(
@@ -33,25 +34,31 @@ def fetch_records(session, token, endpoint, filters, page_size=200):
         if not batch or len(rows) > total: raise RuntimeError("Material pagination count mismatch")
         page += 1
 
-def write_records(path, rows, kind):
+def write_records(path, rows, kind, progress=None):
     from storage.raw_tables import source_columns
     code = "integration_terminal_inventory" if kind == "inventory" else "integration_terminal_outbound"
     headers = source_columns(code)
-    unknown = set().union(*(set(r) for r in rows)) - set(FIELDS[kind]) if rows else set()
+    unknown = {key for row in rows for key in row} - set(FIELDS[kind])
     # Keep any newly introduced response fields too; importer adds them under its dataset lock.
     headers = headers + sorted(unknown - set(headers))
-    workbook = Workbook()
-    ws = workbook.active
-    ws.append(headers)
-    for row in rows:
+    workbook = Workbook(write_only=True)
+    ws = workbook.create_sheet('Sheet')
+    def literal(value):
+        if isinstance(value, str):
+            cell = WriteOnlyCell(ws, value=value)
+            cell.data_type = 's'
+            return cell
+        return value
+    ws.append([literal(name) for name in headers])
+    for index, row in enumerate(rows, 1):
         values = []
         for name in headers:
             value = row.get(name) if name in row else row.get(LEGACY.get(name)) if kind == "outbound" else None
             if isinstance(value, (dict,list)): value = json.dumps(value, ensure_ascii=False)
-            values.append(value)
+            values.append(literal(value))
         ws.append(values)
-        for cell in ws[ws.max_row]:
-            if isinstance(cell.value, str): cell.data_type = "s"
+        if progress and (index % 2000 == 0 or index == len(rows)):
+            progress(index, len(rows))
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     workbook.save(path); workbook.close()
 

@@ -9,6 +9,8 @@ import shutil
 import tempfile
 import re
 import uuid
+import sys
+from time import perf_counter
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -289,6 +291,29 @@ def _import_keyed(connection, dataset, staged, run_id, counts):
         _audit_and_version(connection, dataset, key, row, row_hash, run_id, utc_now(), audit)
 
 
+def _flush_inventory_batch(connection, dataset, period, run_id, pending):
+    """Batch snapshot links/audits; upsert preserves the existing first-seen fields."""
+    if not pending:
+        return
+    connection.executemany(
+        'INSERT INTO raw_period_row (dataset_code, period_start, period_end, source_row_number, row_id) VALUES (?, ?, ?, ?, ?)',
+        [(*period, position, row_id) for position, row_id, _, _, _ in pending])
+    connection.executemany(
+        '''INSERT INTO raw_record_audit
+           (dataset_code, source_record_id, row_hash, first_run_id, last_run_id, first_seen_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE row_hash=VALUES(row_hash), last_run_id=VALUES(last_run_id), last_seen_at=VALUES(last_seen_at)''',
+        [(dataset.code, str(row_id), row_hash, run_id, run_id, observed, observed)
+         for _, row_id, _, row_hash, observed in pending])
+    connection.executemany(
+        f'''INSERT INTO {quote_identifier(version_table(dataset.code))}
+            (source_record_id, run_id, row_hash, source_data, observed_at) VALUES (?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE source_record_id=VALUES(source_record_id)''',
+        [(str(row_id), run_id, row_hash, payload, observed)
+         for _, row_id, payload, row_hash, observed in pending])
+    pending.clear()
+
+
 def _import_period(connection, dataset, staged, content_hash, start, end, run_id, counts):
     period = (dataset.code, start, end)
     current = connection.execute(
@@ -315,6 +340,8 @@ def _import_period(connection, dataset, staged, content_hash, start, end, run_id
     names = ', '.join(map(quote_identifier, columns))
     insert = f"INSERT INTO {table} ({names}) VALUES ({', '.join('?' for _ in columns)})"
     linked = set()
+    batch_inventory = dataset.code == 'integration_terminal_inventory'
+    pending = []
     for line in staged:
         _number, row, row_hash = json.loads(line)
         values = tuple(row[c] for c in columns)
@@ -329,6 +356,13 @@ def _import_period(connection, dataset, staged, content_hash, start, end, run_id
         else:
             counts['unchanged'] += 1
         linked.add(row_id)
+        if batch_inventory:
+            payload, _ = row_payload(row)
+            pending.append((len(linked), row_id, payload, row_hash, utc_now()))
+            if len(pending) >= 500:
+                _flush_inventory_batch(connection, dataset, period, run_id, pending)
+                print(f'[库存入库] 已关联{len(linked):,}条；源文件{counts["read"]:,}条', file=sys.stderr, flush=True)
+            continue
         connection.execute(
             'INSERT INTO raw_period_row (dataset_code, period_start, period_end, source_row_number, row_id) VALUES (?, ?, ?, ?, ?)',
             (*period, len(linked), row_id),
@@ -338,6 +372,9 @@ def _import_period(connection, dataset, staged, content_hash, start, end, run_id
             (dataset.code, str(row_id)),
         ).fetchone()
         _audit_and_version(connection, dataset, str(row_id), row, row_hash, run_id, utc_now(), audit)
+    if batch_inventory:
+        _flush_inventory_batch(connection, dataset, period, run_id, pending)
+        print(f'[库存入库] 数据写入完成：关联{len(linked):,}条，重复{counts["duplicates"]:,}条；等待事务提交', file=sys.stderr, flush=True)
     connection.execute(
         'UPDATE raw_period_batch SET row_count=? WHERE dataset_code=? AND period_start=? AND period_end=?',
         (len(linked), *period),
@@ -357,7 +394,13 @@ def import_file(database_path: Path | None, dataset: Dataset, source_path: Path,
         raise ValueError('开始日期和结束日期必须一起提供')
     if period_start and date.fromisoformat(period_start) > date.fromisoformat(period_end):
         raise ValueError('开始日期不能晚于结束日期')
+    started = perf_counter()
+    def progress(message):
+        if dataset.code == 'integration_terminal_inventory':
+            print(f'[库存入库 +{perf_counter() - started:.1f}s] {message}', file=sys.stderr, flush=True)
+    progress('开始检查数据库结构')
     initialize(database_path)
+    progress('结构检查完成，开始文件校验')
     digest = file_sha256(source_path)
     archived = archive_file(source_path, archive_root, dataset, digest) if archive_root else None
     run_id = f"etl_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
@@ -376,11 +419,14 @@ def import_file(database_path: Path | None, dataset: Dataset, source_path: Path,
         lock_name = 'raw:' + hashlib.sha256(f'{database_name}:{dataset.code}'.encode()).hexdigest()[:50]
         locked = False
         try:
+            progress('等待数据集导入锁')
             locked = connection.execute('SELECT GET_LOCK(?, 60) AS acquired', (lock_name,)).fetchone()['acquired'] == 1
             if not locked:
                 raise RuntimeError(f'{dataset.code}: 等待其他导入结束超时')
             with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as staged:
+                progress('开始解析、校验并暂存源文件')
                 content_hash = _stage(source_path, dataset, staged, counts, errors)
+                progress(f'源文件校验完成：{counts["read"]:,}条；开始关联原始记录')
                 if file_sha256(source_path) != digest:
                     raise RuntimeError('校验期间源文件发生变化，请重新导入')
                 if dataset.auto_increment:
@@ -394,6 +440,7 @@ def import_file(database_path: Path | None, dataset: Dataset, source_path: Path,
                  counts['failed'], counts['duplicates'], run_id),
             )
             connection.commit()
+            progress('事务提交成功')
         except Exception as exc:
             connection.rollback()
             connection.execute(

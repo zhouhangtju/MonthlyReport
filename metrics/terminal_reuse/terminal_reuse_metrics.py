@@ -11,6 +11,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from storage.database import connect
+from metrics.opening.dedicated_line_metrics import CITY_ORDER
+from metrics.terminal_recovery.districts import EXCLUDED, load_mapping
 
 CODE = 'terminal_reuse'
 
@@ -43,6 +45,15 @@ def calculate(month, inventory_run, inventory_data_month=None, source_note=None)
     device_rows = defaultdict(list)
     device_stock = defaultdict(lambda: defaultdict(float))
     totals = [0., 0.]
+    city_totals = {city.removesuffix('市'): [0., 0.] for city in CITY_ORDER}
+    unassigned_city_totals = defaultdict(lambda: [0., 0.])
+    county_mapping = load_mapping(ROOT / 'metrics/terminal_recovery/区县信息汇总.xlsx')
+    county_totals = {
+        (city, county): [0., 0.]
+        for city, _alias, county in county_mapping.entries if city in city_totals
+    }
+    for city in city_totals:
+        county_totals[city, '未匹配区县'] = [0., 0.]
     onu = defaultdict(lambda: [0., 0.])
     groups = defaultdict(lambda: [0., 0.])
     for item in rows:
@@ -52,6 +63,27 @@ def calculate(month, inventory_run, inventory_data_month=None, source_note=None)
         reuse = float(r.get('返修物资数量有SN') or 0) + float(r.get('回收物资数量有SN') or 0)
         total = float(r.get('新物资数量有SN') or 0) + reuse
         totals[0] += reuse; totals[1] += total
+        city = str(r.get('地市') or '').strip().removesuffix('市')
+        if city in city_totals:
+            city_totals[city][0] += reuse
+            city_totals[city][1] += total
+            if '标准区县' in ih:
+                county = str(r.get('标准区县') or '').strip()
+            else:
+                original = str(r.get('区县') or '').strip()
+                county = county_mapping.match(original, city)
+                if original in EXCLUDED:
+                    county = ''
+                elif not county:
+                    county = county_mapping.match(r.get('标题', r.get('title')), city, keyword=True)
+            if county in ('', '未归属区县', '未匹配区县'):
+                county = '未匹配区县'
+            counts = county_totals.setdefault((city, county), [0., 0.])
+            counts[0] += reuse
+            counts[1] += total
+        else:
+            unassigned_city_totals[city][0] += reuse
+            unassigned_city_totals[city][1] += total
         device_rows[r.get('型号匹配')].append((str(r['地市']).strip().removesuffix('市'), r.get('业务类别'), reuse, total))
         if r.get('型号匹配') == 'ONU':
             city = str(r['地市']).removesuffix('市')
@@ -94,8 +126,22 @@ def calculate(month, inventory_run, inventory_data_month=None, source_note=None)
             'consumption_chart':consumption,'utilization_chart':utilization,
             'low_cities':[r['city'] for r in sorted((r for r in consumption if r['rate'] is not None),key=lambda r:(r['rate'],r['city']))[:3]]}
     ono_n = sum(v[0] for v in onu.values())
-    return {'metric_set': CODE, 'schema_version': '1.1', 'report_month': month,
+    city_overall_consumption = [
+        dict(city=city, **ratio(*counts)) for city, counts in city_totals.items()
+    ]
+    county_overall_consumption = [
+        dict(city=city, county=county, **ratio(*counts))
+        for (city, county), counts in sorted(county_totals.items())
+    ]
+    unassigned_city_consumption = [
+        dict(source_city=city, **ratio(*counts))
+        for city, counts in sorted(unassigned_city_totals.items())
+    ]
+    return {'metric_set': CODE, 'schema_version': '1.3', 'report_month': month,
             'overall_consumption': ratio(*totals), 'overall_utilization': ratio(totals[0], stock_total),
+            'city_overall_consumption': city_overall_consumption,
+            'county_overall_consumption': county_overall_consumption,
+            'unassigned_city_consumption': unassigned_city_consumption,
             'devices': devices, 'onu_consumption': ratio(ono_n, sum(v[1] for v in onu.values())),
             'onu_utilization': ratio(ono_n, sum(onu_stock.values())), 'charts': charts,
             'low_onu_cities': [c for c,v in sorted(((c,v) for c,v in onu.items() if v[1]>0), key=lambda x: (x[1][0]/x[1][1],x[0]))[:3]],
@@ -116,12 +162,24 @@ def save(r, now):
     month=r['report_month']; dt=datetime.strptime(month,'%Y-%m')
     with connect() as c:
         c.execute('''INSERT INTO metric_run(metric_run_id,metric_code,metric_version,period_start,period_end,started_at,finished_at,status,source_runs)
-            VALUES (?,?,?,?,?,?,?,?,?)''', (r['metric_run_id'], CODE, '1.1', month+'-01',
+            VALUES (?,?,?,?,?,?,?,?,?)''', (r['metric_run_id'], CODE, '1.3', month+'-01',
             f'{month}-{calendar.monthrange(dt.year,dt.month)[1]:02d}',now,now,'success',json.dumps(r['sources'],ensure_ascii=False)))
         results=[]
         for key in ['overall_consumption','overall_utilization','onu_consumption','onu_utilization']:
             value=r[key]
             results.append((r['metric_run_id'],key,'province',json.dumps({'month':month,'scope':'全省'},ensure_ascii=False),value['numerator'],value['denominator'],value['rate']))
+        for value in r.get('city_overall_consumption', []):
+            dimensions = {'month': month, 'city': value['city'],
+                          'business': '全部业务', 'device': '全部设备'}
+            results.append((r['metric_run_id'], 'overall_consumption', 'city',
+                            json.dumps(dimensions, ensure_ascii=False),
+                            value['numerator'], value['denominator'], value['rate']))
+        for value in r.get('county_overall_consumption', []):
+            dimensions = {'month': month, 'city': value['city'], 'county': value['county'],
+                          'business': '全部业务', 'device': '全部设备'}
+            results.append((r['metric_run_id'], 'overall_consumption', 'county',
+                            json.dumps(dimensions, ensure_ascii=False),
+                            value['numerator'], value['denominator'], value['rate']))
         for business,rows in r['charts'].items():
             for value in rows:
                 results.append((r['metric_run_id'],'onu_utilization' if business=='ONU利用率' else 'onu_business_consumption',

@@ -56,6 +56,8 @@ def read_sheet1(path: Path) -> tuple[list[dict[str, object]], dict[str, object]]
     if "sheet1" not in workbook.sheetnames:
         raise ValueError(f"{path.name} 缺少 sheet1")
     sheet = workbook["sheet1"]
+    # Some exports declare A1 even when the sheet contains more rows and columns.
+    sheet.reset_dimensions()
     header_row = None
     headers = None
     for row_number, row in enumerate(sheet.iter_rows(values_only=True), 1):

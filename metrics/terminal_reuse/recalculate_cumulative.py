@@ -1,6 +1,7 @@
 from pathlib import Path
 from collections import defaultdict
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from tempfile import TemporaryDirectory
 from openpyxl.utils.datetime import from_excel
 import re,json,xlrd
 import sys
@@ -13,6 +14,8 @@ parser=argparse.ArgumentParser(description='累计终端利旧指标：历史中
 parser.add_argument('--month',required=True)
 parser.add_argument('--opening-stock',type=Path,default=ROOT/'data/24年5月库存数量.xls')
 parser.add_argument('--output-dir',type=Path,default=ROOT/'outputs/terminal_reuse/cumulative')
+parser.add_argument('--mode', choices=('db', 'both'), default='db',
+                    help='both 额外导出截至报告月的历史中间结果 Excel')
 args=parser.parse_args()
 month=args.month
 from datetime import datetime
@@ -36,6 +39,38 @@ excluded_counties=[]
 
 def read(p):
  w=load_workbook(p,read_only=True,data_only=True);r=list(w.active.values);w.close();return r
+
+
+def export_history(month, destination):
+    with connect() as connection:
+        rows = connection.execute(
+            """SELECT sheet_name, report_month, dimension_type, city, county,
+                      new_sn, repair_sn, recovery_sn, recovered_quantity
+               FROM intermediate_terminal_reuse_history
+               WHERE report_month <= ? AND sheet_name IN ('装机利旧数', '拆回终端数')
+               ORDER BY report_month, dimension_type, city, county""",
+            (month,),
+        ).fetchall()
+
+    workbook = Workbook(write_only=True)
+    installation = workbook.create_sheet('装机利旧数')
+    recovery = workbook.create_sheet('拆回终端数')
+    headers = ('月份', '统计层级', '地市', '区县')
+    installation.append((*headers, '新物资数量有SN', '返修物资数量有SN', '回收物资数量有SN'))
+    recovery.append((*headers, '已拆回设备数量'))
+    for row in rows:
+        level = {'city': '地市', 'county': '区县'}.get(row['dimension_type'], row['dimension_type'])
+        dimensions = (row['report_month'], level, row['city'], row['county'])
+        if row['sheet_name'] == '装机利旧数':
+            installation.append((*dimensions, row['new_sn'], row['repair_sn'], row['recovery_sn']))
+        else:
+            recovery.append((*dimensions, row['recovered_quantity']))
+
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        temporary = Path(directory) / destination.name
+        workbook.save(temporary)
+        temporary.replace(destination)
+
 with connect() as c:
  # Use September database intermediates, replacing only the same normalized county/month in calculation below.
  a=c.execute("SELECT sheet_headers FROM terminal_installation_reuse_audit WHERE metric_run_id=?",(installation_run,)).fetchone();h=json.loads(a['sheet_headers'])['sheet5'];sept=[dict(zip(h,json.loads(x['row_data']))) for x in c.execute("SELECT row_data FROM intermediate_terminal_installation_reuse WHERE metric_run_id=? AND sheet_name='sheet5'",(installation_run,)).fetchall()]
@@ -125,3 +160,7 @@ with connect() as c:
     c.execute('INSERT INTO result_terminal_reuse(metric_run_id,metric_code,dimension_type,dimension_value,numerator,denominator,metric_value) VALUES (?,?,?,?,?,?,?)',(run,code,level,json.dumps({'month':month,'label':row['label']},ensure_ascii=False),row['reuse'],den,row['reuse']/den if den else None))
 (OUT/f'累计页填充数据_{month}.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
 print(run)
+if args.mode == 'both':
+    history_file = OUT / f'终端利旧历史中间结果_{month}.xlsx'
+    export_history(month, history_file)
+    print(history_file)

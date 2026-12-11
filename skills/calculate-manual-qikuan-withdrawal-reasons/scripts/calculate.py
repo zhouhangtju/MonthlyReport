@@ -13,7 +13,10 @@ from storage.manual_evidence import archive, source_hash, DEFAULT_ARCHIVE
 
 from qikuan_common import CATEGORY_FIELDS, CITIES, iter_records, normalize_city, normalize_text, reason_summary, top_three, validate_month
 
-from metrics.opening.bycity.dedicated_line_metrics_by_city import DEFAULT_COUNTY_MAP, load_county_mapping
+from metrics.opening.bycity.dedicated_line_metrics_by_city import load_county_mapping
+from storage.qikuan_acceptance import prepare_month_input
+
+DEFAULT_COUNTY_MAP = Path(__file__).resolve().parents[3] / "metrics/terminal_recovery/区县信息汇总.xlsx"
 from metrics.opening.bycity.withdrawal_metrics_by_city import locate_cell
 
 INCLUDED_REMARKS = {"退单完成", "撤单完成"}
@@ -94,21 +97,38 @@ def calculate(records, source: str, sheet: str, month: str | None = None, *, cou
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="按地市和一级原因统计企宽撤退单")
-    parser.add_argument("--input", required=True, type=Path); parser.add_argument("--sheet", default="Sheet1"); parser.add_argument("--month"); parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--input", type=Path, help="可选；未指定时按月份读取数据库最新成功批次"); parser.add_argument("--sheet", default="Sheet1"); parser.add_argument("--month"); parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--mysql", action="store_true", help="同时保存到 MySQL（需要 --month）")
     parser.add_argument("--county-map", type=Path, default=DEFAULT_COUNTY_MAP)
     parser.add_argument("--no-county", action="store_true", help="关闭默认开启的区县统计")
     parser.add_argument("--archive-root", type=Path, default=DEFAULT_ARCHIVE, help="省市原始清单归档根目录")
+    parser.add_argument("--batch-id", help="可选；固定数据库批次，不传则取完整周期最新成功批次")
     args = parser.parse_args()
     if not args.month:
         parser.error("计算归档需要 --month YYYY-MM")
     print("正在读取原始清单并计算…", flush=True)
+    validate_month(args.month)
+    if args.input and args.batch_id:
+        parser.error("--input 与 --batch-id 不能同时使用")
+    database_source = None
+    database_records = None
+    if args.input is None:
+        args.input, database_source, database_records = prepare_month_input(
+            args.month, args.output.parent / ".qikuan_db_sources", batch_id=args.batch_id)
+        args.sheet = "Sheet1"
+        print(f"读取数据库批次：{database_source['batch_id']}，明细 {len(database_records)} 条", flush=True)
     fingerprint = source_hash(args.input)
     columns = ["CITY", "OP_REMARK", "FIRST_LEVEL_PROBLEM"]
     if not args.no_county:
         columns.append("CELL")
-    result = calculate(iter_records(args.input, args.sheet, columns), str(args.input), args.sheet,
+    records = (enumerate(database_records, 2) if database_records is not None
+               else iter_records(args.input, args.sheet, columns))
+    result = calculate(records, str(args.input), args.sheet,
                        args.month, county_map=args.county_map, include_county=not args.no_county)
+    if database_source is not None:
+        result["audit"].update(input_mode="database", source_batch_id=database_source["batch_id"],
+                               period_start=database_source["period_start"], period_end=database_source["period_end"],
+                               captured_at=database_source["captured_at"])
     print("指标计算完成，准备归档…", flush=True)
     archive(result, args.input, args.sheet, args.archive_root, args.county_map,
             not args.no_county, fingerprint)

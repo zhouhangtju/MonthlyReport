@@ -88,7 +88,8 @@ SECTION_SLIDE_MAP = {
     "企宽业务": [7, 8],
     "专线自动情况": [1, 2, *range(12, 26)],
     "终端回收情况": [1, 2, 27, 28, 29, 30, 31, 32],
-    "业务支撑情况": [1, 2, 34, 35],
+    "业务支撑情况": [1, 2, 34, 35, 36],
+    "售后投诉处理情况": [36],
 }
 
 
@@ -449,17 +450,20 @@ def _merge_template_content_types(output_xml, template_xml):
     ET.register_namespace("", ns)
     output_root = ET.fromstring(output_xml)
     template_root = ET.fromstring(template_xml)
-    existing_defaults = {node.attrib.get("Extension") for node in output_root.findall(f"{{{ns}}}Default")}
+    # OPC extensions are case-insensitive. Registering both jpg and JPG makes
+    # PowerPoint/.NET reject a package even when every XML part parses.
+    existing_defaults = {node.attrib.get("Extension", "").casefold() for node in output_root.findall(f"{{{ns}}}Default")}
     existing_overrides = {node.attrib.get("PartName") for node in output_root.findall(f"{{{ns}}}Override")}
     template_prefixes = (
         "/ppt/slideMasters/",
         "/ppt/slideLayouts/",
         "/ppt/theme/",
+        "/ppt/tags/",
     )
     for node in template_root.findall(f"{{{ns}}}Default"):
-        if node.attrib.get("Extension") not in existing_defaults:
+        if node.attrib.get("Extension", "").casefold() not in existing_defaults:
             output_root.append(node)
-            existing_defaults.add(node.attrib.get("Extension"))
+            existing_defaults.add(node.attrib.get("Extension", "").casefold())
     for node in template_root.findall(f"{{{ns}}}Override"):
         part_name = node.attrib.get("PartName", "")
         if part_name.startswith(template_prefixes) and part_name not in existing_overrides:
@@ -827,6 +831,7 @@ def apply_template_master(pptx_path, template_path):
         "ppt/slideMasters/",
         "ppt/slideLayouts/",
         "ppt/theme/",
+        "ppt/tags/",
     )
     template_media = {"ppt/media/image1.jpeg"}
     temp_path = None
@@ -992,9 +997,37 @@ def main():
     if template_path is not None and not template_path.exists():
         raise FileNotFoundError(f"找不到PPT模板：{template_path}")
 
+    if args.section == ['售后投诉处理情况']:
+        from reporting.after_sales_complaint_data import read_after_sales_complaint
+        report = read_after_sales_complaint(str(args.end_month))
+        if report is None:
+            raise ValueError('该月售后投诉处理结果尚未计算，请先运行 after_sales_complaint_metrics.py')
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        data = {'currentMonth': str(args.end_month), 'afterSalesComplaint': report}
+        data_json = output_path.with_suffix('.json')
+        data_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        output_path.with_suffix('.audit.json').write_text(json.dumps({
+            'after_sales_complaint_run': report['metric_run_id'],
+            'source_runs': report['source_runs'], 'quality': report['quality'],
+        }, ensure_ascii=False, indent=2), encoding='utf-8')
+        env = os.environ.copy()
+        env['NODE_PATH'] = str(NODE_MODULES)
+        if template_path is not None:
+            env['PPT_TEMPLATE_MASTER'] = '1'
+        else:
+            env.pop('PPT_TEMPLATE_MASTER', None)
+        subprocess.run([str(NODE_BIN), str(BASE_DIR / 'after_sales_complaint_slide.js'),
+                        str(data_json), str(output_path)], cwd=BASE_DIR, env=env, check=True)
+        if template_path is not None:
+            apply_template_master(output_path, template_path)
+        if not args.keep_json:
+            data_json.unlink(missing_ok=True)
+        print(f'完成：{output_path}')
+        return
+
     manual_by_section = {
         '业务发展情况': set(), '企宽业务': set(), '终端回收情况': set(),
-        '专线自动情况': {AUTOMATION}, '业务支撑情况': {WITHDRAWAL, QIKUAN, RETURN, REPEAT, COMBINED_REPEAT},
+        '售后投诉处理情况': set(), '专线自动情况': {AUTOMATION}, '业务支撑情况': {WITHDRAWAL, QIKUAN, RETURN, REPEAT, COMBINED_REPEAT},
     }
     required_manual = (
         set().union(*(manual_by_section[section] for section in args.section))

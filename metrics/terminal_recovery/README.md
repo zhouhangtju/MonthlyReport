@@ -44,7 +44,7 @@ py -3.10 metrics/terminal_recovery/terminal_recovery_export_online.py --start-da
 - 账号密码和原请求筛选条件保持不变。专线拆机脚本复用物资脚本的自动登录获取新 Token，并保存至项目 `collector/credentials/zhengqi_yitihua.json`，不再读取旧 OpenClaw 工作区的凭据路径。
 - 物资 collector 同时导入物料名称映射表，优先使用指定下载目录的版本，否则采用模块自带版本。
 - metrics 不再接受 `--input-dir` 或 `--source`，从 MySQL 源快照读取；`--database` 仅为旧命令兼容参数。
-- metrics 可用 `--output-dir` 指定本地输出目录，默认项目 `outputs`。
+- metrics 可用 `--output-dir` 指定本地输出目录，默认项目 `outputs/terminal_recovery_online`。
 - 原始下载、辅助 CSV、算数中间 Excel 在 database 模式下使用临时目录并自动清理。
 
 ## 源数据

@@ -112,8 +112,8 @@ def summarize_month(batches, month, include_current=False, temp_dir=None, city_v
                     products[business, product] += 1
                     if city in CITY_ORDER:
                         cities[business, city, product] += 1
-                        if include_current and city_volumes is not None:
-                            city_volumes.observe(city, business, product, row)
+                        if city_volumes is not None:
+                            city_volumes.observe(city, business, product, row, month=month)
                 if include_current and business == BUSINESS_TYPE:
                     for _, field, automatic in actions[kind]:
                         if row[field] == automatic:

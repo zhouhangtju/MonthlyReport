@@ -1450,4 +1450,6 @@ complaintFaultSlide.addChart([
 complaintFaultSlide.addText('35', { x: 12.58, y: 7.18, w: 0.35, h: 0.18, fontFace: 'Microsoft YaHei', fontSize: 8, color: C.gray, align: 'right', margin: 0 });
 complaintFaultSlide.addNotes('业务情况-商客业务重复投诉与新装报障，页面数据来自重复投诉与新装报障结果表。');
 
+require('./after_sales_complaint_slide').addAfterSalesComplaintSlide(pptx, D.afterSalesComplaint, D.currentMonth, addTemplateBackground, 36);
+
 pptx.writeFile({ fileName: outputFile });

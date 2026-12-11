@@ -1,4 +1,4 @@
-"""互联网专线新装报障率 V2：筛选专线/专网投诉，并在匹配前剔除退单。"""
+"""互联网专线新装报障率 V2：筛选专线/专网投诉，仅剔除无报结意见的退单。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from metrics.installation.common import (
 )
 
 METRIC_CODE = "dedicated_line_install_fault_rate"
-METRIC_VERSION = "2.1.0"
+METRIC_VERSION = "2.2.0"
 RETURNED_FLAGS = {"1", "1.0", "是"}
 INVALID_IDS = {"", "/", "nan", "none", "null", "nat"}
 
@@ -44,12 +44,13 @@ def calculate(
             reason = "业务类别不包含专线或专网"
         else:
             business_rows += 1
-            if text(source.get("是否退单")) in RETURNED_FLAGS:
+            completion_empty = text(source.get("完成建议")).lower() in INVALID_IDS
+            if text(source.get("是否退单")) in RETURNED_FLAGS and completion_empty:
                 returned_rows += 1
-                reason = "投诉退单"
+                reason = "投诉退单且报结意见为空"
             elif (
                 text(source.get("客服流水号")).lower() in INVALID_IDS
-                and text(source.get("完成建议")).lower() in INVALID_IDS
+                and completion_empty
             ):
                 empty_complaint_rows += 1
                 reason = "客服流水号和报结意见均为空"
@@ -108,7 +109,7 @@ def calculate(
         "deduplication": "不去重，每条有效新装记录独立计数",
         "count_unit": "新装记录",
         "complaint_business_scope": "业务类别包含专线或专网",
-        "returned_complaints": "匹配前剔除是否退单为1、1.0或是的投诉；空值保留",
+        "returned_complaints": "仅剔除是否退单为1、1.0或是且完成建议（报结意见）为空的投诉；有报结意见的退单保留；NULL等空值标记按空处理",
         "complaint_time": "投诉派单时间在统计期内",
         "empty_complaint_exclusion": "客服流水号和完成建议（人工导出称报结意见）均为空时剔除；NULL等空值标记按空处理",
     }

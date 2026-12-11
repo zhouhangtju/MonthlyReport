@@ -2,6 +2,7 @@
 import json
 
 TABLES = {
+    'after_sales_complaint_metrics': 'result_after_sales_complaint',
     'qikuan_opening_metrics': 'result_qikuan_opening',
     'qikuan_activation_silence': 'result_qikuan_activation_silence',
     'terminal_recovery': 'result_terminal_recovery',
@@ -19,6 +20,7 @@ TABLES = {
 # Explicit columns expose the same dimensions for direct SQL inspection.
 RATE_FIELDS = {'scope': 'scope', 'city': 'city', 'business_type': 'business_type'}
 FIELDS = {owner: dict(RATE_FIELDS) for owner in TABLES}
+FIELDS['after_sales_complaint_metrics'] = {'month': 'month', 'city': 'city', 'county': 'county', 'level': 'assurance_level', 'category': 'reason_category'}
 FIELDS['qikuan_opening_metrics'] = {'month': 'month', 'scope': 'scope', 'city': 'city'}
 FIELDS['qikuan_activation_silence'] = {
     'month': 'month', 'city': 'city', 'district': 'district', 'grid': 'grid',

@@ -326,6 +326,56 @@ def add_comparisons(results: list[dict[str, object]], city: str, end_month: str)
             ))
 
 
+    add_internet_county_product_comparisons(results, city, end_month)
+
+
+def add_internet_county_product_comparisons(results, city, month):
+    """Compare explicit monthly counts; missing periods never become zero."""
+    base = {}
+    counties = set()
+    for item in results:
+        dim = item["dimension"]
+        if item["metric_code"] != "internet_opening_orders" or dim.get("city") != city:
+            continue
+        if item["dimension_type"] not in ("month_city_product", "month_city_county_product",
+                                          "month_city_county"):
+            continue
+        county = dim.get("county")
+        if county is not None:
+            counties.add(county)
+        base[county, dim.get("product"), dim.get("month")] = item
+
+    # City product YoY already exists in add_comparisons.
+    targets = [(None, product, "mom") for product in INTERNET_PRODUCTS]
+    targets.extend((county, product, suffix) for county in sorted(counties)
+                   for product in [None, *INTERNET_PRODUCTS] for suffix in ("mom", "yoy"))
+    for county, product, suffix in targets:
+        comparison = shift_month(month, -1 if suffix == "mom" else -12)
+        current = base.get((county, product, month))
+        previous = base.get((county, product, comparison))
+        missing = [m for m, item in ((month, current), (comparison, previous))
+                   if item is None or item["numerator"] is None]
+        dims = dict(month=month, comparison_month=comparison, city=city)
+        kind = "month_city"
+        if county is not None:
+            dims["county"] = county
+            kind += "_county"
+        if product is not None:
+            dims["product"] = product
+            kind += "_product"
+        kind += "_comparison"
+        code = f"internet_product_opening_{suffix}" if product is not None else f"internet_opening_orders_{suffix}"
+        if missing:
+            dims.update(calculation_status="数据缺失", missing_months=missing)
+            item = result(code, kind, dims, 0, 0)
+            item.update(numerator=None, denominator=None, metric_value=None)
+        else:
+            denominator = previous["numerator"]
+            dims["calculation_status"] = "基期为零" if denominator == 0 else "正常"
+            item = result(code, kind, dims, current["numerator"] - denominator, denominator)
+        results.append(item)
+
+
 def add_rolling_results(results: list[dict[str, object]], city: str, end_month: str) -> None:
     months = {shift_month(end_month, offset) for offset in range(-11, 1)}
     for product in INTERNET_PRODUCTS[:2]:

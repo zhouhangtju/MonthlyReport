@@ -30,8 +30,8 @@ class CityVolumes:
             row.get("区县名称"), row.get("主题"), self.mapping["aliases"][city.removesuffix("市")]
         )
 
-    def observe(self, city, business, product, row):
-        self.counties[city, self.county(city, row), business, product] += 1
+    def observe(self, city, business, product, row, month=None):
+        self.counties[month or self.month, city, self.county(city, row), business, product] += 1
 
     def monthly(self, month, products):
         self.months.add(month)
@@ -43,11 +43,12 @@ class CityVolumes:
                 items.append(citydev.result(code, "month_city", dims, sum(counts)))
                 for name, n in zip(names, counts):
                     items.append(citydev.result(code, "month_city_product", dict(dims, product=name), n))
-                if month != self.month:
+                if month not in {self.month, citydev.shift_month(self.month, -1),
+                                 citydev.shift_month(self.month, -12)}:
                     continue
                 for county in self.labels(city):
                     dims2 = dict(dims, county=county)
-                    counts = [self.counties[city, county, business, name] for name in names]
+                    counts = [self.counties[month, city, county, business, name] for name in names]
                     items.append(citydev.result(code, "month_city_county", dims2, sum(counts)))
                     for name, n in zip(names, counts):
                         items.append(
@@ -89,6 +90,8 @@ class CityVolumes:
             )
             for item in items:
                 dim = item["dimension"]
+                if "comparison_month" in dim and "county" in dim:
+                    continue
                 if "comparison_month" in dim:
                     code = item["metric_code"].split("_")[0] + "_opening_orders"
                     kind = "month_city_product" if "product" in dim else "month_city"
