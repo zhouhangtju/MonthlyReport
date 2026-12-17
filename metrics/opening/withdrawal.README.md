@@ -2,7 +2,7 @@
 
 ## 1. 指标用途
 
-本模块从 MySQL 的 `integration_opening` 数据集计算专线开通撤退单率，不读取原始 Excel 或 `export` 目录。
+本模块默认从 MySQL 的 `integration_opening` 读取原始工单，也支持直接读取本地采集文件。
 
 计算脚本：`metrics/opening/withdrawal.py`
 
@@ -15,6 +15,30 @@ python3 metrics/opening/withdrawal.py \
 ```
 
 默认输出：`outputs/专线开通撤退单率_开始日期_结束日期.json`。
+
+### 指定地市和输入来源
+
+在项目根目录执行。以下两条命令分别使用数据库和本地文件，第二条仅输出文件，全程无需连接 MySQL。
+
+```powershell
+python metrics/opening/withdrawal.py --month 2026-11 --city 杭州
+python metrics/opening/withdrawal.py --month 2026-11 --source file --city 杭州 --mode file
+```
+
+- `--source database` 为默认值。`--source file` 读取采集目录 `data/raw/integration/integration_opening/售中开通工单_2026-10-26_至_2026-11-25.xlsx`，也支持 .xls。日期随统计周期变化。缺文件、同一期有两种格式或同工单号内容冲突时停止。重复相同行按入库口径合并。
+- `--city` 支持浙江11地市简称或带市后缀。省级命令省略此参数。地市结果仅保留本市、区县和市内业务类型，默认写入 `outputs/bycity/杭州/`。入库时 metric_run.metric_code 追加 `_杭州` 等地市简称，仍写 result_opening_withdrawal，按批次 ID 查询。
+- `--mode` 控制结果输出，默认 both。原始文件直接计算时 source_runs 记录文件绝对路径。
+
+### 自定义采集目录
+
+采集和计算使用同一个根目录，脚本会自动追加 `integration_opening`。从项目根目录运行示例命令。
+
+```powershell
+python collector/integration/fetch_withdrawal_orders.py --month 2026-11 --mode file --output-dir "D:\业务数据"
+python metrics/opening/withdrawal.py --month 2026-11 --source file --source-dir "D:\业务数据" --city 杭州 --mode file
+```
+
+两条命令都使用 `D:\业务数据\integration_opening`。省略目录时共用 `config/raw_paths.py` 中的 `INTEGRATION_RAW_DIR`，初始值为 `data/raw/integration`。显式指定目录后只查该目录，找不到文件时停止并提示补取命令。数据库来源不接受 `--source-dir`。结果文件位置仍由 `--output` 控制。
 
 ## 3. 默认暂行口径
 
@@ -77,7 +101,7 @@ python3 metrics/opening/withdrawal.py \
 
 默认同时计算全省、地市和区县撤退率及竣工量，结果统一写入 MySQL 的 result_opening_withdrawal，区县维度为 city_county，dimension_value 包含 city 和 county。区县数量包含未归属区县，确保汇总闭合。
 
-默认映射文件为项目根目录下 data/区县信息汇总.xlsx，需包含地市、区县、标准区县三列。可用 --county-map 指定其他路径。匹配顺序为原始区县精确匹配、区县关键词匹配、工单主题关键词回填。
+默认映射文件为项目根目录下 data/区县信息汇总.xlsx，缺失时使用 metrics/terminal_recovery/区县信息汇总.xlsx，需包含地市、区县、标准区县三列。可用 --county-map 指定其他路径。匹配顺序为原始区县精确匹配、区县关键词匹配、工单主题关键词回填。
 
 使用 --no-county 关闭区县统计，此时无需映射表，沿用原有统计范围。Python 调用 calculate() 或 run() 可传 include_county=False 关闭。
 

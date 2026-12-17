@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from metrics.terminal_recovery.city_business import read_city
 from storage.database import _database_name, connect
 from reporting.database_results import CITIES, DEVICES, BUSINESSES
 from config.report_periods import integration_opening_period
@@ -121,32 +122,7 @@ class TerminalResults:
         self.missing: dict[str, dict] = {}
         self.used: dict[str, dict] = {}
         with connect(database) as connection:
-            runs = connection.execute(
-                """SELECT * FROM metric_run WHERE metric_code='terminal_recovery_metrics_by_city'
-                   AND status='success' AND period_start=? AND period_end=?
-                   ORDER BY started_at DESC, metric_run_id DESC""",
-                (self.start, self.end),
-            ).fetchall()
-            selected = None
-            selected_rows = []
-            city_short = self.city.removesuffix("市")
-            for run in runs:
-                rows = connection.execute(
-                    """SELECT result_id,metric_run_id,metric_code,dimension_type,
-                              dimension_value,numerator,denominator,metric_value
-                       FROM result_terminal_recovery WHERE metric_run_id=? ORDER BY result_id""",
-                    (run["metric_run_id"],),
-                ).fetchall()
-                parsed = [dict(row, dimension=json.loads(row["dimension_value"])) for row in rows]
-                if any(row["dimension_type"] in {"district_summary", "city_business"}
-                       and str(row["dimension"].get("label") or "").startswith(city_short + "·")
-                       for row in parsed):
-                    selected, selected_rows = dict(run), parsed
-                    break
-            if selected is None:
-                raise RuntimeError(f"没有找到 {self.city} {month} 的成功地市终端回收指标批次")
-            self.run = selected
-            self.rows = selected_rows
+            self.run, self.rows = read_city(connection, self.start, self.end, self.city)
 
     def value(self, kind: str, label: str, column: str):
         def same(actual, expected):

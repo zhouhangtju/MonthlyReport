@@ -14,7 +14,8 @@ from typing import Any
 
 from collector.integration.login import BASE_URL, credentials, login_token
 from config.datasets import get_dataset
-from config.report_periods import integration_opening_period
+from config.raw_paths import INTEGRATION_RAW_DIR
+from config.report_periods import integration_opening_period, integration_opening_stem
 from storage.terminal_recovery import has_source_coverage, save_source
 from storage.database import has_successful_coverage
 
@@ -137,7 +138,7 @@ def download_one(
     if timeout <= 0:
         raise ValueError("timeout 必须大于 0")
     output_dir.mkdir(parents=True, exist_ok=True)
-    existing = list(output_dir.glob(f"售中开通工单_{start}_至_{end}.*"))
+    existing = list(output_dir.glob(f"{integration_opening_stem(start, end)}.*"))
     if existing and not overwrite:
         return sorted(existing)[-1], False
     client = session or build_session(token)
@@ -153,7 +154,7 @@ def download_one(
     extension = excel_extension(response.content)
     if extension is None:
         raise RuntimeError(f"一体化接口未返回 Excel：{response_preview(response)}")
-    target = output_dir / f"售中开通工单_{start}_至_{end}{extension}"
+    target = output_dir / f"{integration_opening_stem(start, end)}{extension}"
     partial = target.with_suffix(target.suffix + ".part")
     try:
         partial.write_bytes(response.content)
@@ -172,7 +173,7 @@ def collect(
     end: str,
     *,
     mode: str = "both",
-    output_dir: Path = Path("data/raw/integration"),
+    output_dir: Path = INTEGRATION_RAW_DIR,
     database: Path | None = None,
     timeout: float = 180,
     refresh: bool = False,
@@ -187,7 +188,7 @@ def collect(
     if mode in {"database", "both"} and not refresh and has_successful_coverage(
         database, DATASET_CODE, start, end
     ) and has_source_coverage(database, [DATASET_CODE], start, end):
-        candidates = list((output_dir / DATASET_CODE).glob(f"售中开通工单_{start}_至_{end}.*"))
+        candidates = list((output_dir / DATASET_CODE).glob(f"{integration_opening_stem(start, end)}.*"))
         return {
             "start": start,
             "end": end,
@@ -249,7 +250,7 @@ def run_script() -> None:
     parser.add_argument("--start-date")
     parser.add_argument("--end-date")
     parser.add_argument("--mode", choices=("file", "database", "both"), default="both")
-    parser.add_argument("--output-dir", type=Path, default=Path("data/raw/integration"))
+    parser.add_argument("--output-dir", type=Path, default=INTEGRATION_RAW_DIR)
     parser.add_argument("--database", type=Path, help="兼容旧命令；始终使用 database.py 中的 MySQL 配置")
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument("--refresh", "--overwrite", dest="refresh", action="store_true")

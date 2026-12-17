@@ -1,0 +1,4 @@
+interface:
+  display_name: "杭州专线开通撤退单率"
+  short_description: "从数据库或本地工单计算杭州市及下辖区县的撤退率和竣工量"
+  default_prompt: "使用 $calculate-opening-withdrawal-rate-hangzhou 计算杭州本期专线开通撤退单率。"

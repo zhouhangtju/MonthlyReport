@@ -185,7 +185,9 @@ python3 reporting/export_complaint_results.py \
 
 ## 售后投诉处理情况
 
-业务支撑章节追加“售后投诉处理情况”页（完整月报第36页）。读取 `after_sales_complaint_audit` 中目标自然月最新成功计算批次及对应 `result_after_sales_complaint` 结果口径，不在绘图时重算。先运行 `calculate-after-sales-complaint-metrics`。本页只展示平均时长、分等级时长、逐单SLA超时及完成建议原因TOP5，暂不展示万投比。
+业务支撑章节追加“售后投诉处理情况”页（完整月报第36页）。读取 `metric_run` 中目标自然月最新成功计算批次及对应 `result_after_sales_complaint` 结果口径，不在绘图时重算。先运行 `calculate-after-sales-complaint-metrics`。本页使用上二下三布局，展示各地市处理时长、各保障等级标准与实际时长、上月和本月地市万投比、全省近13个月万投比、投诉原因TOP5。摘要展示全省平均时长及极值、SLA达标情况、投诉量、万投比和投诉量前三地市。
+
+历史月份按自然月优先读取正式成功批次的万投比，缺少时读取数据库中 after_sales_ratio_history 批次。首次迁移可执行 python tools/import_after_sales_history.py。缺失月份发出警告并留空。绘图只依赖 metric_run 和 result_after_sales_complaint。本期需使用 1.6.2 或以上版本算数，包含 sla_standard_hours。
 
 单页导出：
 

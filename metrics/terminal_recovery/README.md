@@ -50,7 +50,7 @@ py -3.10 metrics/terminal_recovery/terminal_recovery_export_online.py --start-da
 ## 源数据
 
 通过公共 `storage/importer.py` 按 XLSX 业务列导入原始表，并保存 `tr_source_snapshot`、`tr_source_row`，以保留原行序、重复记录、类型和样式。
-metrics 读取日期完全匹配的每类最新源快照，缺失时直接报错，不自动读取下载目录。
+原有 --start-date / --end-date 模式读取日期完全匹配的每类最新源快照，缺失时直接报错，不自动读取下载目录。
 使用专线拆机、EOMS 服务类工单、终端入库、物资基准库、物料名称映射五类源数据。
 终端出库仍取数入库，但不参与原汇总算法。
 各源快照关联的 etl_run ID 会记录在指标计算批次中。
@@ -132,3 +132,27 @@ py -3.10 -m unittest discover -s tests -p 'test_terminal_recovery*.py' -v
 ```
 
 物料名称表以“物料名称”为主键，物资基准库以“物料基准ID”为主键；出入库采用自增 id，并通过独立周期关联表记录同周期明细；全部业务列完全相同的行不重复插入，跨周期复用已有行。原工作簿快照仍保留原始重复行，终端回收算数继续使用周期快照。原始表列名与 config/raw_columns.json 的文件表头对应，去除首尾空格。
+
+## 省市共用批次（4.0）
+
+按完整自然月执行一次 terminal_recovery_export_online.py，使用 --mode both 或 database。
+省级和地市 PPT 均从 result_terminal_recovery 读取同一月份按 started_at、metric_run_id 倒序的首个成功 terminal_recovery 批次。
+旧月份缺少 city_business 时重新执行省级入口，不再单独生成地市准备或计算批次。历史批次保留。
+
+city_business 按省级业务列和设备行展开 11 个地市，含零值。当前为 11 × 5 × 7 = 385 条。
+JSON 的 results 包含明细，city_business_quality 记录范围外字段行数和单边汇总差额。
+回收总数沿用全部设备口径，不能用五类设备合计替代。
+
+## 自定义周期
+
+```powershell
+py -3.10 metrics/terminal_recovery/terminal_recovery_export_online.py --start-time 2026-11-28 --end-time 2026-12-02 --mode both
+```
+
+- --start-time 和 --end-time 支持下划线别名，格式 YYYY-MM-DD，包含首尾两天。两组日期都完整时优先用自定义组，任一组只传一项时报错。
+- 默认 --auto-fetch。按专线工单结束时间、服务工单报结时间和入库确认时间独立检查覆盖，按月拆分并补取缺口。--no-auto-fetch 只复用已有数据，缺口报错。--refresh 强制重取所有来源，与 --no-auto-fetch 互斥。即使 --mode file，自动补取的原始数据也会入库，指标只写文件。
+- 首次初始化通过 sql/schema.sql 自动创建 tr_source_query_range，记录新采集的入库实际查询区间。已有快照及手工导入沿用登记周期，实际范围不确定时应强制刷新。早于 2026-02-26 的服务类补取取消固定创建日期下限。
+- 使用成功导入且无失败行的快照，含仅有表头的零记录快照。每天优先使用最新快照，按区间先后拼接并保留段内源顺序，不按原始行内容去重。时间不可解析、表头不兼容或快照校验失败时停止。参考表优先选截止日以前最近的版本，若只有较新版本则用最新可用版本。
+- 合并后一次执行原有工单匹配、设备去重及省市区县汇总。输出名含起止日期。结果仍用 terminal_recovery，版本为 4.0-range。即使自定义周期恰好是完整自然月，常规省市月报也不会选取该版本。
+
+自定义周期使用 tr_source_row 的行记录筛选及计算，参考表同样以数据库单元格为准。快照缺行或行号不连续时停止，禁止回退到原始 Excel 数值。可核对 coverage.row_source 及 source_snapshots。

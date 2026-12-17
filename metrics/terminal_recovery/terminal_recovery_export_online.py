@@ -4,6 +4,7 @@
 import argparse
 import json
 import re
+import sys
 from collections import Counter, defaultdict
 from copy import copy
 from functools import lru_cache
@@ -18,6 +19,11 @@ from openpyxl.utils import get_column_letter
 # ============================================================
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if __name__ == "__main__":
+    sys.path.insert(0, str(SCRIPT_DIR.parents[1]))
+
+from metrics.terminal_recovery.city_business import CityBusiness
+
 DEFAULT_INPUT_DIR = Path(r"D:\edge_download")
 DEFAULT_OUTPUT_DIR = SCRIPT_DIR.parents[1] / "outputs" / "terminal_recovery_online"
 MATERIAL_NAME_SOURCE_FILE = SCRIPT_DIR / "物料名称表.xlsx"
@@ -1301,19 +1307,15 @@ def build_detail_summary_sheet(wb):
     business_totals = defaultdict(float)
     city_totals = defaultdict(float)
 
+    cross = CityBusiness(STANDARD_CITIES, SUMMARY_MODEL_TYPES, SUMMARY_BUSINESS_TYPES)
     for row in range(2, source_ws.max_row + 1):
         model = normalize_text(source_ws.cell(row, columns[MODEL_MATCH_COLUMN]).value)
+        quantity = to_number(source_ws.cell(row, columns[TOTAL_QUANTITY_COLUMN]).value)
+        business_type = normalize_text(source_ws.cell(row, columns[BUSINESS_CATEGORY_2_COLUMN]).value)
+        city = normalize_city(source_ws.cell(row, columns[CITY_COLUMN]).value)
+        cross.add(city, model, business_type, quantity)
         if model not in SUMMARY_MODEL_TYPES:
             continue
-
-        quantity = to_number(
-            source_ws.cell(row, columns[TOTAL_QUANTITY_COLUMN]).value
-        )
-        business_type = normalize_text(
-            source_ws.cell(row, columns[BUSINESS_CATEGORY_2_COLUMN]).value
-        )
-        city = normalize_city(source_ws.cell(row, columns[CITY_COLUMN]).value)
-
         if business_type in SUMMARY_BUSINESS_TYPES:
             business_totals[model, business_type] += quantity
         if city in STANDARD_CITIES:
@@ -1369,7 +1371,10 @@ def build_detail_summary_sheet(wb):
             if isinstance(cell.value, (int, float)):
                 cell.number_format = "0"
 
+    rows, quality = cross.finish(MATCHED_RETURN_SHEET, business_totals, city_totals)
     return {
+        "city_business_rows": rows,
+        "city_business_quality": quality,
         "business_grand_total": sum(business_totals.values()),
         "city_grand_total": sum(city_totals.values()),
     }
@@ -1486,9 +1491,14 @@ def update_return_device_sheet(workbook_file, output_file=None):
 # 统一执行入口
 # ============================================================
 def parse_args():
-    parser = argparse.ArgumentParser(description="生成指定月份的终端回收率汇总表")
-    parser.add_argument("--start-date", required=True)
-    parser.add_argument("--end-date", required=True)
+    parser = argparse.ArgumentParser(description="生成指定月份或自定义日期范围的终端回收率汇总表")
+    parser.add_argument("--start-date", help="原有同月快照开始日期")
+    parser.add_argument("--end-date", help="原有同月快照结束日期")
+    parser.add_argument("--start-time", "--start_time", help="自定义周期开始日期 YYYY-MM-DD")
+    parser.add_argument("--end-time", "--end_time", help="自定义周期结束日期 YYYY-MM-DD（含当日）")
+    parser.add_argument("--auto-fetch", action=argparse.BooleanOptionalAction, default=True,
+                        help="自定义周期缺少原始数据时自动补取并入库，默认开启")
+    parser.add_argument("--refresh", action="store_true", help="自定义周期强制重新取数")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--district-map", type=Path, help="含地市、区县、标准区县的映射表；默认在输出目录查找")
     parser.add_argument("--mode", choices=("file", "database", "both"), default="both")
@@ -1506,8 +1516,13 @@ def validate_dates(start_date, end_date):
     return start.strftime("%Y-%m")
 
 
-def export(start_date, end_date, input_dir=DEFAULT_INPUT_DIR, output_dir=DEFAULT_OUTPUT_DIR):
-    month = validate_dates(start_date, end_date)
+def export(start_date, end_date, input_dir=DEFAULT_INPUT_DIR, output_dir=DEFAULT_OUTPUT_DIR, *, custom=False):
+    if custom:
+        from metrics.terminal_recovery.period import bounds
+        bounds(start_date, end_date)
+        month = start_date[:7]
+    else:
+        month = validate_dates(start_date, end_date)
     input_dir, output_dir = Path(input_dir), Path(output_dir)
     sources = [input_dir / path for path in get_business_source_files(month)]
     material = input_dir / "物料名称表.xlsx"
@@ -1518,7 +1533,8 @@ def export(start_date, end_date, input_dir=DEFAULT_INPUT_DIR, output_dir=DEFAULT
         if not source.is_file():
             raise FileNotFoundError(source)
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_file = output_dir / get_output_file(month)
+    filename = f"终端回收率汇总表_{start_date}_{end_date}.xlsx" if custom else get_output_file(month)
+    output_file = output_dir / filename
     build_workbook(month, *sources, material_name_source_file=material,
                    province_material_source_file=baseline, output_file=output_file)
     stats = update_return_device_sheet(output_file, output_file)
@@ -1528,7 +1544,8 @@ def export(start_date, end_date, input_dir=DEFAULT_INPUT_DIR, output_dir=DEFAULT
     stats["city_scope_audit_file"] = str(audit_file.resolve())
     return output_file, stats
 
-def export_database(start_date, end_date, database, output_dir=DEFAULT_OUTPUT_DIR, mode="both", district_map=None):
+def export_database(start_date, end_date, database, output_dir=DEFAULT_OUTPUT_DIR, mode="both", district_map=None,
+                    *, custom=False, auto_fetch=True, refresh=False):
     import json
     import sys
     import tempfile
@@ -1538,7 +1555,12 @@ def export_database(start_date, end_date, database, output_dir=DEFAULT_OUTPUT_DI
     from metrics.installation.common import save_metric
     from metrics.terminal_recovery.districts import resolve_mapping, load_mapping, build_district_report, metric_rows
 
-    validate_dates(start_date, end_date)
+    if custom:
+        from metrics.terminal_recovery.period import bounds, prepare
+        bounds(start_date, end_date)
+    else:
+        validate_dates(start_date, end_date)
+    label = f"{start_date}_{end_date}" if custom else start_date[:7]
     mapping_file = resolve_mapping(output_dir, district_map)
     load_mapping(mapping_file)
     if mode not in {"file", "database", "both"}:
@@ -1547,10 +1569,18 @@ def export_database(start_date, end_date, database, output_dir=DEFAULT_OUTPUT_DI
     with tempfile.TemporaryDirectory(prefix="terminal_recovery_") as directory:
         print("正在从数据库恢复源快照……", flush=True)
         source_dir = Path(directory) / "sources"
-        snapshots = restore_sources(database, start_date, end_date, source_dir)
+        if custom:
+            snapshots, coverage = prepare(database, start_date, end_date, source_dir,
+                                          auto_fetch=auto_fetch, refresh=refresh)
+        else:
+            snapshots = restore_sources(database, start_date, end_date, source_dir)
         print("源快照恢复完成，正在运行原汇总算法……", flush=True)
         target_dir = output_dir if mode in {"file", "both"} else Path(directory) / "report"
-        output_file, stats = export(start_date, end_date, source_dir, target_dir)
+        if custom:
+            output_file, stats = export(start_date, end_date, source_dir, target_dir, custom=True)
+            stats["coverage"] = coverage
+        else:
+            output_file, stats = export(start_date, end_date, source_dir, target_dir)
         # Database-only mode also retains exclusions after its temporary workbook
         # is removed. File/both modes already write into the persistent directory.
         if mode == "database":
@@ -1562,12 +1592,14 @@ def export_database(start_date, end_date, database, output_dir=DEFAULT_OUTPUT_DI
             stats["city_scope_audit_file"] = str(audit_file.resolve())
         source_runs = source_run_ids(database, snapshots)
         report = read_report(output_file, start_date, end_date, snapshots, source_runs)
+        if custom:
+            report["coverage"] = coverage
         report["city_scope_exclusions"] = {
             "excluded_count": stats["city_scope_excluded_count"],
             "audit_file": stats["city_scope_audit_file"],
         }
         print("正在清洗区县并计算区县回收率……", flush=True)
-        district_file = Path(target_dir) / f"终端回收区县结果_{start_date[:7]}.xlsx"
+        district_file = Path(target_dir) / f"终端回收区县结果_{label}.xlsx"
         district_args = (
             source_dir / f"一体化专线拆机清单_{start_date[:7]}.xlsx",
             source_dir / f"服务类产品支撑工单_{start_date[:7]}.xlsx",
@@ -1576,10 +1608,13 @@ def export_database(start_date, end_date, database, output_dir=DEFAULT_OUTPUT_DI
         try:
             report["districts"] = build_district_report(*district_args, district_file)
         except PermissionError:
-            district_file = Path(target_dir) / f"终端回收区县结果_口径修正_{start_date[:7]}.xlsx"
+            district_file = Path(target_dir) / f"终端回收区县结果_口径修正_{label}.xlsx"
             print(f"原区县结果表正在使用，改为输出：{district_file}", flush=True)
             report["districts"] = build_district_report(*district_args, district_file)
-        report["metric_version"] = "3.0"
+        report["metric_version"] = "4.0-range" if custom else "4.0"
+        detail = stats["detail_summary_counts"]
+        report["results"].extend(detail.pop("city_business_rows"))
+        report["city_business_quality"] = detail["city_business_quality"]
         report["results"].extend(metric_rows(report["districts"]))
         stats["district_file"] = str(district_file.resolve()) if mode in {"file", "both"} else None
         report["metric_run_id"] = None
@@ -1596,8 +1631,20 @@ def export_database(start_date, end_date, database, output_dir=DEFAULT_OUTPUT_DI
     return (output_file if mode in {"file", "both"} else None), stats
 
 
-def run_export(start_date, end_date, *, mode="both", database=None,
-               output_dir=DEFAULT_OUTPUT_DIR, district_map=None):
+def run_export(start_date=None, end_date=None, *, mode="both", database=None,
+               output_dir=DEFAULT_OUTPUT_DIR, district_map=None, start_time=None, end_time=None,
+               auto_fetch=True, refresh=False):
+    for lo, hi, flags in [(start_date, end_date, "--start-date / --end-date"),
+                          (start_time, end_time, "--start-time / --end-time")]:
+        if (lo is None) != (hi is None):
+            raise ValueError(f"{flags} 必须成对提供")
+    if start_time is not None:
+        return export_database(start_time, end_time, database, output_dir, mode, district_map,
+                               custom=True, auto_fetch=auto_fetch, refresh=refresh)
+    if start_date is None:
+        raise ValueError("请指定统计周期 --start-date / --end-date 或 --start-time / --end-time")
+    if refresh or not auto_fetch:
+        raise ValueError("--refresh 和 --no-auto-fetch 仅用于自定义周期")
     return export_database(start_date, end_date, database, output_dir, mode, district_map)
 
 

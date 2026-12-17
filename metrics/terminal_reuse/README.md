@@ -32,3 +32,9 @@ python reporting/build_internet_line_ppt.py --month 2026-09 --section 终端回�
 结果写入metric_run、result_terminal_reuse和terminal_reuse_cumulative_audit；绘图从成功审计结果读取。累计页为全量月报29页，原三页设备利旧顺延30—32页，支撑页顺延34—35页。终端章节输出含封面目录共8页；章节多选仍有效。没有使用--cumulative-slide外部PPT合并参数。
 
 部署须同时迁移历史中间表及其修订记录和期初库存文件；仅复制代码不能补齐历史数据。历史仅到8月时可计算9月，此后按月依次生成，不应跳过历史月份。
+
+## 1.4 当月及 1.1 累计
+
+当月结果仍写 result_terminal_reuse。overall_consumption 和 overall_utilization 包含 province、city、county。库存按物料仓库库存统计明细剔除不可利旧型号，区县使用终端回收标准映射，未匹配区县单列。地市净额须与 sheet1 减 sheet2 相等。要求库存中间批次含区县字段和明细。
+ONU 整体、三类业务耗用、其他设备耗用和利用率按省市落库。device_consumption 全业务省级保留原维度（无 business），全业务地市标记全部业务，指定业务省市用实际业务名。读取时要区分业务范围。分母为零的数据库比例为 NULL，原图表 0/0 展示约定保留。
+累计省级按地市分子分母汇总。累计入口仍按原流程维护 intermediate_terminal_reuse_history，依赖历史数据和期初库存。回收批次限定自然月并排除自定义周期。新批次不会覆盖旧结果，查询时按 metric_run_id 选择。

@@ -57,7 +57,7 @@ WS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CRED = os.path.join(WS, "credentials", "zhengqi_yitihua.json")
 
 DEFAULT_ACCOUNT = "13738074615"
-DEFAULT_PASSWORD = "Zsins@126"
+DEFAULT_PASSWORD = "Zsins@127"
 
 # 数据源单次最多返回 20000 条。
 EXPORT_PAGE_SIZE = 20000
@@ -608,12 +608,12 @@ def download_directory(mode, output_dir, reuse_existing=False):
         yield Path(output_dir)
 
 
-def finish_exports(files, start_date, end_date, mode, database):
+def finish_exports(files, start_date, end_date, mode, database, *, inbound_end=None):
     with tempfile.TemporaryDirectory(prefix="terminal_import_") as directory:
-        return _finish_exports(files, start_date, end_date, mode, database, Path(directory))
+        return _finish_exports(files, start_date, end_date, mode, database, Path(directory), inbound_end)
 
 
-def _finish_exports(files, start_date, end_date, mode, database, staging_dir):
+def _finish_exports(files, start_date, end_date, mode, database, staging_dir, inbound_end=None):
     validate_dates(start_date, end_date)
     if mode not in {"file", "database", "both"}:
         raise ValueError("Unsupported mode")
@@ -633,7 +633,9 @@ def _finish_exports(files, start_date, end_date, mode, database, staging_dir):
         result["etl"][code] = etl
         if etl["failed"]:
             raise RuntimeError(f"{code}: {etl['failed']} rows failed import")
-        etl["snapshot_id"] = save_source(database, code, source, start_date, end_date, etl["run_id"])
+        query_end = inbound_end if code == "integration_terminal_inbound" else None
+        etl["snapshot_id"] = save_source(database, code, source, start_date, end_date, etl["run_id"],
+                                         query_end=query_end)
     return result
 
 
@@ -695,7 +697,8 @@ def collect(start_date, end_date, *, inbound_end_date=None, outbound_end_date=No
         files["terminal_material_names"] = material_names
         from collector.integration.material_api import validate_outbound_file
         validate_outbound_file(files["integration_terminal_outbound"])
-        result = finish_exports(files, start_date, end_date, mode, database)
+        result = finish_exports(files, start_date, end_date, mode, database,
+                                inbound_end=None if reuse_existing else inbound_end)
         result["query_ranges"] = {
             "terminal_outbound": {"start": start_date, "end": outbound_end},
             "terminal_inbound": {"start": inbound_start, "end": inbound_end},

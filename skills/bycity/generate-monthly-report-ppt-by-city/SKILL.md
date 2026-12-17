@@ -5,7 +5,7 @@ description: 从 MySQL 已落库的地市及区县级指标生成15页地市月�
 
 # 生成地市月报 PPT
 
-只调用 `reporting/by-city/build_internet_line_ppt_by_city.py`，从成功的 `orchestration_opening_metrics_by_city`、`orchestration_automation_metrics_by_city`、`terminal_recovery_metrics_by_city` 和 `business_support_withdrawal_by_city` 指标批次生成15页 PPT。地市指标批次必须与目标月份和目标地市一致。
+只调用 `reporting/by-city/build_internet_line_ppt_by_city.py`，从成功的 `orchestration_city_metrics`、`terminal_recovery` 和 `business_support_withdrawal_by_city` 指标批次生成15页 PPT。终端回收取当月最新成功省级批次中的本市明细，缺少 city_business 时重跑省级入口。
 
 ## 页面结构
 
@@ -37,7 +37,7 @@ description: 从 MySQL 已落库的地市及区县级指标生成15页地市月�
 | --- | --- | --- | --- |
 | 业务发展情况 | 省级入口 `metrics/opening/dedicated_line_metrics.py` | `orchestration_city_metrics` | `result_orchestration_city` |
 | 专线自动情况 | 省级入口 `metrics/opening/dedicated_line_metrics.py` | `orchestration_city_metrics` | `result_orchestration_city` |
-| 终端回收情况 | [calculate-terminal-recovery-by-city](../calculate-terminal-recovery-by-city/SKILL.md) | `terminal_recovery_metrics_by_city` | `result_terminal_recovery` |
+| 终端回收情况 | [calculate-terminal-recovery-by-city](../calculate-terminal-recovery-by-city/SKILL.md) | `terminal_recovery` | `result_terminal_recovery` |
 | 业务情况—集团撤退单 | [calculate-opening-withdrawal-metrics-by-city](../calculate-opening-withdrawal-metrics-by-city/SKILL.md) | `business_support_withdrawal_by_city` | `result_opening_withdrawal` |
 
 计算步骤、原始数据和人工文件参数以对应计算技能为准。本技能只读数据库结果，不在绘图阶段读取人工 Excel 或重新计算业务指标。集团撤退单的专线原因和企宽明细必须在计算阶段选用本次周期的文件。

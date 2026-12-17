@@ -40,7 +40,7 @@ if hasattr(sys.stdout, "reconfigure"):
 # ============================================================
 
 ACCOUNT = "13738074615"
-PASSWORD = "Zsins@126"
+PASSWORD = "Zsins@127"
 
 CAS_BASE = "http://10.76.149.228:9082"
 EOMS_WEB_BASE = "http://eoms.zj.chinamobile.com"
@@ -208,7 +208,8 @@ def create_export_session(token):
 # 导出任务
 # ============================================================
 
-def build_export_variables(begin_finish_time, month_end_time, service_type, operate_type="拆除"):
+def build_export_variables(begin_finish_time, month_end_time, service_type, operate_type="拆除",
+                           *, historical=False):
     if operate_type not in {"拆除", "开通"}:
         raise ValueError("Unsupported operation type")
     common = [
@@ -216,7 +217,7 @@ def build_export_variables(begin_finish_time, month_end_time, service_type, oper
         {"pageSize": 10},
         {
             "params": {
-                "beginCreateTime": FIXED_BEGIN_CREATE_TIME,
+                **({} if historical else {"beginCreateTime": FIXED_BEGIN_CREATE_TIME}),
                 "beginFinishTime": begin_finish_time,
                 "endCreateTime": month_end_time,
                 "endFinishTime": month_end_time,
@@ -370,12 +371,12 @@ def download_export(session, job_id, begin_finish_time, month_end_time, prefix, 
     )
 
 
-def export_qiwan(begin_finish_time, month_end_time, service_type=None, output_dir=None, *, operate_type="拆除"):
+def export_qiwan(begin_finish_time, month_end_time, service_type=None, output_dir=None, *, operate_type="拆除", historical=False):
     variables, prefix = build_export_variables(
         begin_finish_time,
         month_end_time,
         service_type,
-        operate_type=operate_type,
+        operate_type=operate_type, historical=historical,
     )
     payload = {
         "datasource_id": "",
@@ -391,7 +392,7 @@ def export_qiwan(begin_finish_time, month_end_time, service_type=None, output_di
 
     print(
         f"[{ts()}] 创建导出任务 [{prefix}]: "
-        f"创建时间 {FIXED_BEGIN_CREATE_TIME} ~ {month_end_time}，"
+        f"创建时间 {'不限' if historical else FIXED_BEGIN_CREATE_TIME} ~ {month_end_time}，"
         f"完成时间 {begin_finish_time} ~ {month_end_time}"
     )
     result = create_export_job(session, payload)
@@ -506,7 +507,7 @@ def _finish_exports(files, start_date, end_date, mode, database, staging_dir):
 
 
 def collect(start_date, end_date, *, mode="both", database=None,
-            output_dir=Path(OUTPUT_DIR), reuse_existing=False, refresh=False):
+            output_dir=Path(OUTPUT_DIR), reuse_existing=False, refresh=False, historical=False):
     month = validate_dates(start_date, end_date)
     if mode not in {"file", "database", "both"}:
         raise ValueError("Unsupported mode")
@@ -518,7 +519,7 @@ def collect(start_date, end_date, *, mode="both", database=None,
         path = target_dir / f"服务类产品支撑工单_{month}.xlsx"
         if not reuse_existing:
             path = export_qiwan(start_date + " 00:00:00", end_date + " 23:59:59",
-                                service_type="全量", output_dir=str(target_dir))
+                                service_type="全量", output_dir=str(target_dir), historical=historical)
         return finish_exports({"eoms_service_removal_order": path}, start_date, end_date, mode, database)
 
 

@@ -24,7 +24,7 @@ end=f'{month}-{calendar.monthrange(period.year,period.month)[1]:02d}'
 OUT=args.output_dir;OUT.mkdir(parents=True,exist_ok=True)
 with connect() as c:
  def latest(code):
-  r=c.execute("SELECT metric_run_id FROM metric_run WHERE metric_code=? AND period_end=? AND status='success' ORDER BY started_at DESC,metric_run_id DESC LIMIT 1",(code,end)).fetchone()
+  r=c.execute("SELECT metric_run_id FROM metric_run WHERE metric_code=? AND period_start=? AND period_end=? AND RIGHT(metric_version,6)<>'-range' AND status='success' ORDER BY started_at DESC,metric_run_id DESC LIMIT 1",(code,month+"-01",end)).fetchone()
   if not r:raise ValueError('缺少当月成功批次：'+code)
   return r['metric_run_id']
  installation_run=latest('terminal_installation_reuse')
@@ -124,16 +124,21 @@ for level in ('city','county'):
   den=rec[level].get(key,0)+(stock or 0)
   result[level].append({'label':key,'reuse':n,'outbound':d,'consumption':n/d if d else None,'recovered':rec[level].get(key,0),'opening_stock':stock,'utilization_denominator':den,'utilization':n/den if den else None})
 result['summary']={level:{k:sum(x[k] for x in result[level]) for k in ('reuse','outbound','recovered','utilization_denominator')} for level in ('city','county')}
-(OUT/f'独立计算结果_{month}.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8');print(json.dumps(result['summary'],ensure_ascii=False));print('blank cells',len(blank));
 import uuid
-from datetime import datetime
 run='terminal_reuse_cumulative_'+uuid.uuid4().hex
 result['metric_run_id']=run
-for level in ('city','county'):
- t=result['summary'][level];t['consumption']=t['reuse']/t['outbound'];t['utilization']=t['reuse']/t['utilization_denominator'];t['opening_stock']=t['utilization_denominator']-t['recovered']
-result['city_chart']=sorted(result['city'],key=lambda r:-r['consumption'])
-result['county_consumption_bottom10']=sorted(result['county'],key=lambda r:r['consumption'])[:10]
-result['county_utilization_bottom10']=sorted(result['county'],key=lambda r:r['utilization'])[:10]
+for t in result['summary'].values():
+    for key, base in [('consumption','outbound'), ('utilization','utilization_denominator')]:
+        t[key] = t['reuse']/t[base] if t[base] else None
+    t['opening_stock'] = t['utilization_denominator']-t['recovered']
+result['province'] = [dict(result['summary']['city'], label='全省')]
+result['city_chart']=sorted(result['city'],key=lambda r:(r['consumption'] is None,-(r['consumption'] or 0)))
+for key in ('consumption','utilization'):
+    valid = [r for r in result['county'] if r[key] is not None]
+    result[f'county_{key}_bottom10'] = sorted(valid, key=lambda r:r[key])[:10]
+(OUT/f'独立计算结果_{month}.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
+print(json.dumps(result['summary'],ensure_ascii=False))
+print('blank cells',len(blank))
 with connect() as c:
  c.execute('CREATE TABLE IF NOT EXISTS terminal_reuse_cumulative_audit (metric_run_id VARCHAR(80) PRIMARY KEY,report_month CHAR(7) NOT NULL,result_json JSON NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4')
  # Replace older county imports with blank city before saving canonical current-month rows.
@@ -152,9 +157,9 @@ with connect() as c:
   label=a['dim']['label'];level='city' if a['dimension_type']=='city_summary' else 'county';city=label.split('·')[0];county=label.split('·')[-1] if level=='county' else ''
   c.execute("INSERT INTO intermediate_terminal_reuse_history (sheet_name,report_month,dimension_type,city,county,new_sn,repair_sn,recovery_sn,recovered_quantity,source_metadata) VALUES ('拆回终端数',?,?,?,?,0,0,0,?,?) ON DUPLICATE KEY UPDATE recovered_quantity=VALUES(recovered_quantity),source_metadata=VALUES(source_metadata)",(month,level,city,county,a['metric_value'],json.dumps({'source_recovery_run':result['source_recovery_run']},ensure_ascii=False)))
  now=datetime.now().isoformat()
- c.execute("INSERT INTO metric_run(metric_run_id,metric_code,metric_version,period_start,period_end,started_at,finished_at,status,source_runs) VALUES (?,'terminal_reuse_cumulative','1.0','2024-06-01',?, ?,?,'success',?)",(run,end,now,now,json.dumps({'installation':result['source_installation_run'],'recovery':result['source_recovery_run'],'history':'intermediate_terminal_reuse_history'},ensure_ascii=False)))
+ c.execute("INSERT INTO metric_run(metric_run_id,metric_code,metric_version,period_start,period_end,started_at,finished_at,status,source_runs) VALUES (?,'terminal_reuse_cumulative','1.1','2024-06-01',?, ?,?,'success',?)",(run,end,now,now,json.dumps({'installation':result['source_installation_run'],'recovery':result['source_recovery_run'],'history':'intermediate_terminal_reuse_history'},ensure_ascii=False)))
  c.execute('INSERT INTO terminal_reuse_cumulative_audit VALUES (?,?,?)',(run,month,json.dumps(result,ensure_ascii=False)))
- for level in ('city','county'):
+ for level in ('province','city','county'):
   for row in result[level]:
    for code,den in [('cumulative_consumption',row['outbound']),('cumulative_utilization',row['utilization_denominator'])]:
     c.execute('INSERT INTO result_terminal_reuse(metric_run_id,metric_code,dimension_type,dimension_value,numerator,denominator,metric_value) VALUES (?,?,?,?,?,?,?)',(run,code,level,json.dumps({'month':month,'label':row['label']},ensure_ascii=False),row['reuse'],den,row['reuse']/den if den else None))

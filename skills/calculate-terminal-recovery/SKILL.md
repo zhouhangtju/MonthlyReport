@@ -34,13 +34,13 @@ py -3.11 metrics/terminal_recovery/terminal_recovery_export_online.py --start-da
 
 ## 口径与模式
 
-- 三种模式全部从 MySQL 读取各类最新、日期完全匹配的源快照，恢复临时 Excel 后调用既有算法；不直接从下载目录算数。
+- 原有日期参数下，三种模式全部从 MySQL 读取各类最新、日期完全匹配的源快照，恢复临时 Excel 后调用既有算法；不直接从下载目录算数。
 - 关联单据号在筛选后的候选记录内按“关联单据号+标准地市”去重：同一地市保留源表首次出现的记录，不同地市分别保留；不是先对全部源数据去重，不排序后再取第一条。
 - E企组网、安全终端部署服务进入最终拆回设备结果的允许型号为 `WIFI路由器`、`FTTO`、`专线卫士`、`AP`。
 - `file`：完整 Excel 和 JSON，不写结果数据库。
 - `database`：仅写两个目标 sheet 对应的结构化指标，不保留本地结果。
 - `both`：Excel、JSON、MySQL 指标结果都输出，默认模式。
-- 本地名称为 `终端回收率汇总表_YYYY-MM.xlsx` 和 `.json`；Excel 保留完整 11 个 sheet，JSON 仅含 `按地市回收率汇总`、`sheet1`。
+- 本地名称为 `终端回收率汇总表_YYYY-MM.xlsx` 和 `.json`；Excel 保留完整 11 个 sheet，JSON 的 sheets 包含 `按地市回收率汇总`、`sheet1`。
 - 数据库使用 `metric_run`、`result_terminal_recovery`，模块 `terminal_recovery`；不将整份结果 Excel 作为 BLOB 保存，不按每个 sheet 新建结果表。
 
 ## 验证与交付
@@ -50,3 +50,19 @@ py -3.11 metrics/terminal_recovery/terminal_recovery_export_online.py --start-da
 同月重复算数会生成新结果批次，不删除旧记录。由复现版切到线上版时必须真正执行本入口才能产生新结果，仅删除旧脚本或重新生成 PPT 不会改变历史结果。
 
 本 Skill 不自动生成 PPT；用户另行要求时再执行 reporting 流程。PPT 默认从已存储结果中选批次，不检查是哪个脚本生成，核对其选择的批次 ID。详细规则见 `metrics/terminal_recovery/README.md`。
+
+## 省市共用批次（4.0）
+
+按完整自然月执行一次 terminal_recovery_export_online.py，使用 --mode both 或 database。
+省级和地市 PPT 均从 result_terminal_recovery 读取同一月份按 started_at、metric_run_id 倒序的首个成功 terminal_recovery 批次。
+旧月份缺少 city_business 时重新执行省级入口，不再单独生成地市准备或计算批次。历史批次保留。
+
+city_business 按省级业务列和设备行展开 11 个地市，含零值。当前为 11 × 5 × 7 = 385 条。
+JSON 的 results 包含明细，city_business_quality 记录范围外字段行数和单边汇总差额。
+回收总数沿用全部设备口径，不能用五类设备合计替代。
+
+## 自定义周期
+
+用户指定任意日期范围时保留实际日期，使用 --start-time YYYY-MM-DD --end-time YYYY-MM-DD（含结束日），不扩展到整月。
+默认按来源自动补取并入库，缺口按月切分。仅用已有快照时加 --no-auto-fetch，强制刷新用 --refresh。
+自定义结果为 4.0-range，按起止日命名，不参与常规月报选批。详见 metrics/terminal_recovery/README.md。

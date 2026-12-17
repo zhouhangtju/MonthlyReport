@@ -18,6 +18,37 @@ def source(order='1', hours=1, **kwargs):
 
 
 class AfterSalesTests(unittest.TestCase):
+    def test_fault_address_and_review(self):
+        rows = [source(投诉内容="【故障地点】浙江省绍兴市越城区"),
+                source("2", 投诉内容="【故障地点】A端:浙江省@杭州市 Z端:浙江省@湖州市"),
+                source("3", 投诉内容="【集团名称】宁波市【故障地点】杭州市湖州街")]
+        a,b,c = m.calculate(rows,"2026-09")["details"]
+        self.assertEqual((a["city"],b["city"],c["city"]),("绍兴","杭州","杭州"))
+        self.assertTrue(b["city_review"])
+        r = m.calculate(rows,"2026-09",city_reviews={"2":"湖州"})
+        self.assertEqual(r["details"][1]["city"],"湖州")
+        with self.assertRaises(ValueError):
+            m.calculate(rows,"2026-09",city_reviews={"2":"宁波"})
+
+    def test_cross_city_actual_location(self):
+        def case(**kw):
+            r = source(投诉内容="【故障地点】A端:浙江省@杭州市@上城区@街道 Z端:浙江省@舟山市@普陀区@街道",
+                       当前责任班组="舟山网络", 最后处理班组="普陀网络部", **kw)
+            d = m.calculate([r], "2026-09")["details"][0]
+            return d["city"], d["city_review"]
+        self.assertEqual(case(附加说明="故障地址：A端:浙江省@杭州市"), ("杭州", False))
+        self.assertEqual(case(附加说明="故障地址：舟山市普陀区"), ("舟山", False))
+        self.assertEqual(case(), ("舟山", True))
+        self.assertEqual(case(附加说明="故障地址：舟山市", 结单意见="故障地址：杭州市"), ("杭州", True))
+
+    def test_fiber_evidence(self):
+        rows = [source(完成建议="传输->光缆"),
+                source("2", 完成建议="光功率不达标", 结单意见="皮线光缆受损"),
+                source("3", 完成建议="光功率不达标", 结单意见="排除光缆故障"),
+                source("4", 完成建议="非集团客户", 附加报结信息="光缆故障")]
+        self.assertEqual([x["reason_category"] for x in m.calculate(rows,"2026-09")["details"]],
+                         ["光缆故障","光缆故障","未匹配","非集客业务"])
+
     def test_exact_sla_boundary_and_unrounded_excess(self):
         for level, limit in m.SLA_HOURS.items():
             with self.subTest(level=level):
@@ -29,9 +60,19 @@ class AfterSalesTests(unittest.TestCase):
 
     def test_missing_and_reverse_time_not_zero_filled(self):
         r = m.calculate([source(), source('2', 结单时间=None), source('3', -1)], '2026-09')
-        self.assertEqual(r['province']['complaint_count'], 3)
+        self.assertEqual(r['province']['complaint_count'], 2)
+        self.assertEqual(r['details'][1]['exclusion_reason'], '结单时间为空')
+        self.assertTrue(r['details'][2]['in_scope'])
         self.assertEqual(r['province']['valid_duration_count'], 1)
         self.assertEqual(r['province']['average_hours'], 1)
+
+    def test_blank_closing_time_excluded_before_aggregation(self):
+        rows = [source(str(i), 结单时间=t) for i, t in enumerate((None, '', '  ', '格式异常'))]
+        r = m.calculate(rows, '2026-09')
+        self.assertEqual(r['quality']['结单时间为空'], 3)
+        self.assertEqual(r['province']['complaint_count'], 1)
+        self.assertEqual(sum(c['complaint_count'] for c in r['cities']), 1)
+        self.assertEqual(r['quality']['原因样本'], 1)
 
     def test_weighted_province_and_source_time_mapping(self):
         r = m.calculate([source(hours=1), source('2', 3), source('3', 8, 所属地市='宁波')], '2026-09')

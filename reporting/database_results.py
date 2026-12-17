@@ -72,6 +72,10 @@ class Results:
             ).fetchall()
             for run in runs:
                 owner = run["metric_code"]
+                if owner == "terminal_recovery" and (
+                    run["period_end"] != self.end or run["metric_version"].endswith("-range")
+                ):
+                    continue
                 if owner not in TABLES:
                     continue
                 is_trend = owner == "orchestration_opening_metrics"
@@ -367,5 +371,6 @@ def build_data(database, month, manual_metrics_dir=None, required_manual=METRIC_
     data['dataAudit']['terminal_reuse_run'] = (data['terminalReuse'] or {}).get('metric_run_id')
     from reporting.after_sales_complaint_data import read_after_sales_complaint
     data['afterSalesComplaint'] = read_after_sales_complaint(month)
+    data['dataAudit']['after_sales_history'] = (data['afterSalesComplaint'] or {}).get('history')
     data['dataAudit']['after_sales_complaint_run'] = (data['afterSalesComplaint'] or {}).get('metric_run_id')
     return data

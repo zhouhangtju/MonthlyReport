@@ -6,6 +6,10 @@ import re
 from datetime import date
 
 
+def integration_opening_stem(start: str, end: str) -> str:
+    return f"售中开通工单_{start}_至_{end}"
+
+
 def integration_opening_period(month: str) -> tuple[str, str]:
     """Return the售中工单 period for a report month: previous-month 26th to current-month 25th."""
     if not re.fullmatch(r"\d{4}-\d{2}", str(month)):

@@ -866,6 +866,42 @@ def apply_template_master(pptx_path, template_path):
             temp_path.unlink(missing_ok=True)
 
 
+def format_after_sales_charts(path):
+    """Match the two clustered charts to the monthly report, keeping native labels."""
+    with zipfile.ZipFile(path) as source:
+        changes = {}
+        for name in source.namelist():
+            if not name.startswith('ppt/charts/chart') or not name.endswith('.xml'):
+                continue
+            xml = source.read(name).decode('utf8')
+            comparison = '各地市万专线投诉比情况' in xml
+            if not comparison and '投诉处理时长分析（小时）' not in xml:
+                continue
+            series = re.findall(r'<c:ser>.*?</c:ser>', xml, re.S)
+            if len(series) != 2:
+                continue
+            colors = ('DA241C', '174989') if comparison else ('174989', 'DF231E')
+            for i, block in enumerate(series):
+                labels = re.search(r'<c:dLbls>.*?</c:dLbls>', block, re.S)
+                if not labels:
+                    continue
+                styled = labels[0].replace('val="174989"', f'val="{colors[i]}"')
+                if comparison:
+                    styled = styled.replace('<c:txPr>', '<c:spPr><a:solidFill><a:srgbClr val="DCE6F1"><a:alpha val="40000"/></a:srgbClr></a:solidFill></c:spPr><c:txPr>')
+                elif i == 0:
+                    styled = styled.replace('formatCode="0.0"', 'formatCode="0"')
+                xml = xml.replace(block, block.replace(labels[0], styled), 1)
+            changes[name] = xml.encode('utf8')
+        if not changes:
+            return
+        with tempfile.NamedTemporaryFile(suffix='.pptx', dir=path.parent, delete=False) as tmp:
+            temp = Path(tmp.name)
+        with zipfile.ZipFile(temp, 'w') as target:
+            for info in source.infolist():
+                target.writestr(info, changes[info.filename] if info.filename in changes else source.read(info))
+    temp.replace(path)
+
+
 def format_terminal_reuse_charts(path):
     NS={'a':'http://schemas.openxmlformats.org/drawingml/2006/main',
         'c':'http://schemas.openxmlformats.org/drawingml/2006/chart',
@@ -990,6 +1026,8 @@ def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     if args.offline_qikuan_preview:
         default_output = OUTPUT_DIR / f"企宽业务_{args.end_month}_预览.pptx"
+    if args.section == ['售后投诉处理情况']:
+        default_output = OUTPUT_DIR / f'售后投诉处理情况_{args.end_month}.pptx'
     output_path = (args.output or default_output).resolve()
     template_path = (args.template or DEFAULT_TEMPLATE).resolve() if args.background_mode == "ppt" else None
     if not NODE_BIN.exists():
@@ -1008,6 +1046,7 @@ def main():
         data_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
         output_path.with_suffix('.audit.json').write_text(json.dumps({
             'after_sales_complaint_run': report['metric_run_id'],
+            'metric_version': report['metric_version'], 'history': report['history'],
             'source_runs': report['source_runs'], 'quality': report['quality'],
         }, ensure_ascii=False, indent=2), encoding='utf-8')
         env = os.environ.copy()
@@ -1020,6 +1059,7 @@ def main():
                         str(data_json), str(output_path)], cwd=BASE_DIR, env=env, check=True)
         if template_path is not None:
             apply_template_master(output_path, template_path)
+        format_after_sales_charts(output_path)
         if not args.keep_json:
             data_json.unlink(missing_ok=True)
         print(f'完成：{output_path}')
@@ -1070,6 +1110,7 @@ def main():
         color_city_product_data_labels(output_path)
         format_withdrawal_line_chart(output_path)
         format_complaint_fault_charts(output_path)
+        format_after_sales_charts(output_path)
         replace_terminal_recovery_slides_from_template(output_path, data["terminalRecovery"], data["currentMonth"])
     if args.section and not args.offline_qikuan_preview:
         selected_pages = sorted({

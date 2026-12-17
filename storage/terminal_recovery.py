@@ -45,7 +45,7 @@ def decode_cell(value):
     return value
 
 
-def save_source(database, code, source, start, end, etl_run_id):
+def save_source(database, code, source, start, end, etl_run_id, *, query_end=None):
     """Store full ordered cell data plus the original workbook for formatting."""
     source = Path(source)
     content = source.read_bytes()
@@ -69,6 +69,11 @@ def save_source(database, code, source, start, end, etl_run_id):
                     hashlib.sha256(content).hexdigest(), 0, content,
                 ),
             )
+            if query_end is not None:
+                conn.execute(
+                    "INSERT INTO tr_source_query_range(snapshot_id,query_start,query_end) VALUES (?,?,?)",
+                    (snapshot_id, start, query_end),
+                )
             row_count = 0
             def snapshot_rows():
                 nonlocal row_count

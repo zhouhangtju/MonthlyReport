@@ -41,7 +41,7 @@ def calculate(month, inventory_run, inventory_data_month=None, source_note=None)
         ih = json.loads(install['sheet_headers'])['匹配']
         rows = c.execute("SELECT row_data FROM intermediate_terminal_installation_reuse WHERE metric_run_id=? AND sheet_name='匹配' ORDER BY source_row_number", (install['metric_run_id'],)).fetchall()
         vh = json.loads(inv['sheet_headers'])
-        stock = c.execute("SELECT sheet_name,row_data FROM intermediate_terminal_inventory_reuse WHERE metric_run_id=? AND sheet_name IN ('sheet1','sheet2')", (inventory_run,)).fetchall()
+        stock = c.execute("SELECT sheet_name,row_data FROM intermediate_terminal_inventory_reuse WHERE metric_run_id=? AND sheet_name IN ('sheet1','sheet2','物料仓库库存统计')", (inventory_run,)).fetchall()
     device_rows = defaultdict(list)
     device_stock = defaultdict(lambda: defaultdict(float))
     totals = [0., 0.]
@@ -84,26 +84,77 @@ def calculate(month, inventory_run, inventory_data_month=None, source_note=None)
         else:
             unassigned_city_totals[city][0] += reuse
             unassigned_city_totals[city][1] += total
-        device_rows[r.get('型号匹配')].append((str(r['地市']).strip().removesuffix('市'), r.get('业务类别'), reuse, total))
+        device_rows[r.get('型号匹配')].append((str(r.get('地市') or '').strip().removesuffix('市'), r.get('业务类别'), reuse, total))
         if r.get('型号匹配') == 'ONU':
-            city = str(r['地市']).removesuffix('市')
+            city = str(r.get('地市') or '').strip().removesuffix('市')
             for bucket in [onu[city], groups[city, r.get('业务类别')]]:
                 bucket[0] += reuse; bucket[1] += total
+    detail_headers = vh.get('物料仓库库存统计', [])
+    required = {'区县', '地市', '可利旧数量', '不可利旧设备型号'}
+    if not required.issubset(detail_headers):
+        raise ValueError(f"库存明细缺少字段：{sorted(required-set(detail_headers))}，请检查库存中间批次")
+    county_stock = defaultdict(float)
+    city_stock = defaultdict(float)
+    detail_stock = defaultdict(float)
     stock_total = 0.
     onu_stock = defaultdict(float)
     for item in stock:
         r = dict(zip(vh[item['sheet_name']], json.loads(item['row_data'])))
+        city = str(r.get('地市') or '').strip().removesuffix('市')
+        if item['sheet_name'] == '物料仓库库存统计':
+            if r['不可利旧设备型号'] is not None:
+                continue
+            qty = float(r['可利旧数量'] or 0)
+            detail_stock[city] += qty
+            county = county_mapping.match(r['区县'], city) or '未匹配区县'
+            county_stock[city, county] += qty
+            continue
         n = float(r.get('可利旧数量') or 0) * (1 if item['sheet_name'] == 'sheet1' else -1)
         stock_total += n
-        device_stock[r.get('物料分类')][str(r['地市']).strip().removesuffix('市')] += n
+        city_stock[city] += n
+        device_stock[r.get('物料分类')][str(r.get('地市') or '').strip().removesuffix('市')] += n
         if r.get('物料分类') == 'ONU':
-            onu_stock[str(r['地市']).removesuffix('市')] += n
+            onu_stock[str(r.get('地市') or '').strip().removesuffix('市')] += n
+    for city in set(city_stock) | set(detail_stock):
+        if city_stock[city] != detail_stock[city]:
+            raise ValueError(f"{city} 库存明细净额与 sheet1 减 sheet2 不一致，请核对库存中间批次")
+    for city, values in city_totals.items():
+        local = [key for key in county_totals if key[0] == city]
+        if any(sum(county_totals[k][i] for k in local) != values[i] for i in (0, 1)):
+            raise ValueError(f"{city} 区县装机量与地市不一致")
+        if sum(county_stock[k] for k in local) != city_stock[city]:
+            raise ValueError(f"{city} 区县库存与地市不一致")
+    for i, total in enumerate(totals):
+        assigned = sum(v[i] for v in city_totals.values())
+        if assigned + sum(v[i] for v in unassigned_city_totals.values()) != total:
+            raise ValueError('省市装机合计不一致')
+    if sum(city_stock.values()) != stock_total:
+        raise ValueError('省市库存合计不一致')
     charts = {}
     for business in ['MPLS VPN专线', '互联网专线', '视频监控']:
         charts[business] = [dict(city=city, **ratio(*v)) for (city, b), v in groups.items() if b == business]
     charts['ONU利用率'] = [dict(city=city, **ratio(v[0], onu_stock[city])) for city, v in onu.items()]
     for rs in charts.values():
         rs.sort(key=lambda r: (r['rate'] is None, -(r['rate'] or 0), r['city']))
+    # 图表保留原展示规则；结构化结果补齐所有地市，用原始分子分母计算。
+    extra = []
+    def add(code, value, **dim):
+        extra.append(dict(metric_code=code, dimension_type='city' if 'city' in dim else 'province',
+                          dimension=dict(month=month, **dim), **value))
+    def aggregate(buckets):
+        return ratio(sum(v[0] for v in buckets.values()), sum(v[1] for v in buckets.values()))
+
+    for city in city_totals:
+        add('onu_consumption', ratio(*onu.get(city, (0, 0))), city=city)
+        add('onu_utilization', ratio(onu.get(city, (0, 0))[0], onu_stock.get(city, 0)),
+            city=city, business='ONU利用率')
+    for business in charts:
+        if business == 'ONU利用率':
+            continue
+        by_city = {c: v for (c, b), v in groups.items() if b == business}
+        add('onu_business_consumption', aggregate(by_city), business=business)
+        for city in city_totals:
+            add('onu_business_consumption', ratio(*by_city.get(city, (0, 0))), city=city, business=business)
     devices = {}
     for device, business in [('摄像头','视频监控'),('WIFI路由器','服务类'),('FTTO','服务类'),('专线卫士','服务类')]:
         city_all = defaultdict(lambda:[0.,0.]); city_business = defaultdict(lambda:[0.,0.])
@@ -113,6 +164,12 @@ def calculate(month, inventory_run, inventory_data_month=None, source_note=None)
                 city_business[city][0]+=n; city_business[city][1]+=d
         for city in sorted(set(onu) | set(device_stock[device])):
             city_all[city]; city_business[city]
+        add('device_consumption', aggregate(city_business), device=device, business=business)
+        for city in city_totals:
+            n, d = city_all.get(city, (0, 0))
+            add('device_consumption', ratio(n,d), city=city, device=device, business='全部业务')
+            add('device_consumption', ratio(*city_business.get(city,(0,0))), city=city, device=device, business=business)
+            add('device_utilization', ratio(n,device_stock[device].get(city, 0)), city=city, device=device)
         consumption=[dict(city=c,**ratio(*v)) for c,v in city_business.items()]
         utilization=[dict(city=c,**ratio(v[0],device_stock[device][c])) for c,v in city_all.items()]
         for values in (consumption,utilization):
@@ -137,11 +194,16 @@ def calculate(month, inventory_run, inventory_data_month=None, source_note=None)
         dict(source_city=city, **ratio(*counts))
         for city, counts in sorted(unassigned_city_totals.items())
     ]
-    return {'metric_set': CODE, 'schema_version': '1.3', 'report_month': month,
+    return {'metric_set': CODE, 'schema_version': '1.4', 'report_month': month,
             'overall_consumption': ratio(*totals), 'overall_utilization': ratio(totals[0], stock_total),
             'city_overall_consumption': city_overall_consumption,
             'county_overall_consumption': county_overall_consumption,
             'unassigned_city_consumption': unassigned_city_consumption,
+            'city_overall_utilization': [dict(city=c, **ratio(v[0], city_stock[c])) for c,v in city_totals.items()],
+            'county_overall_utilization': [dict(city=c, county=k, **ratio(v[0], county_stock[c,k]))
+                                           for (c,k),v in sorted(county_totals.items())],
+            'unassigned_city_stock': {c:n for c,n in city_stock.items() if c not in city_totals},
+            'classified_metrics': extra,
             'devices': devices, 'onu_consumption': ratio(ono_n, sum(v[1] for v in onu.values())),
             'onu_utilization': ratio(ono_n, sum(onu_stock.values())), 'charts': charts,
             'low_onu_cities': [c for c,v in sorted(((c,v) for c,v in onu.items() if v[1]>0), key=lambda x: (x[1][0]/x[1][1],x[0]))[:3]],
@@ -162,34 +224,29 @@ def save(r, now):
     month=r['report_month']; dt=datetime.strptime(month,'%Y-%m')
     with connect() as c:
         c.execute('''INSERT INTO metric_run(metric_run_id,metric_code,metric_version,period_start,period_end,started_at,finished_at,status,source_runs)
-            VALUES (?,?,?,?,?,?,?,?,?)''', (r['metric_run_id'], CODE, '1.3', month+'-01',
+            VALUES (?,?,?,?,?,?,?,?,?)''', (r['metric_run_id'], CODE, '1.4', month+'-01',
             f'{month}-{calendar.monthrange(dt.year,dt.month)[1]:02d}',now,now,'success',json.dumps(r['sources'],ensure_ascii=False)))
         results=[]
         for key in ['overall_consumption','overall_utilization','onu_consumption','onu_utilization']:
             value=r[key]
             results.append((r['metric_run_id'],key,'province',json.dumps({'month':month,'scope':'全省'},ensure_ascii=False),value['numerator'],value['denominator'],value['rate']))
-        for value in r.get('city_overall_consumption', []):
-            dimensions = {'month': month, 'city': value['city'],
-                          'business': '全部业务', 'device': '全部设备'}
-            results.append((r['metric_run_id'], 'overall_consumption', 'city',
-                            json.dumps(dimensions, ensure_ascii=False),
-                            value['numerator'], value['denominator'], value['rate']))
-        for value in r.get('county_overall_consumption', []):
-            dimensions = {'month': month, 'city': value['city'], 'county': value['county'],
-                          'business': '全部业务', 'device': '全部设备'}
-            results.append((r['metric_run_id'], 'overall_consumption', 'county',
-                            json.dumps(dimensions, ensure_ascii=False),
-                            value['numerator'], value['denominator'], value['rate']))
-        for business,rows in r['charts'].items():
-            for value in rows:
-                results.append((r['metric_run_id'],'onu_utilization' if business=='ONU利用率' else 'onu_business_consumption',
-                    'city',json.dumps({'month':month,'city':value['city'],'business':business},ensure_ascii=False),value['numerator'],value['denominator'],value['rate']))
-        for device, item in r.get('devices',{}).items():
+        for code in ('overall_consumption', 'overall_utilization'):
+            for level in ('city', 'county'):
+                for v in r[level + '_' + code]:
+                    dim = dict(month=month, city=v['city'], business='全部业务', device='全部设备')
+                    if level == 'county':
+                        dim['county'] = v['county']
+                    results.append((r['metric_run_id'], code, level, json.dumps(dim, ensure_ascii=False),
+                                    v['numerator'], v['denominator'], v['rate']))
+        for v in r['classified_metrics']:
+            results.append((r['metric_run_id'], v['metric_code'], v['dimension_type'],
+                            json.dumps(v['dimension'], ensure_ascii=False), v['numerator'], v['denominator'], v['rate']))
+        for device, item in r['devices'].items():
             for key in ['consumption','utilization']:
                 v=item[key]
                 results.append((r['metric_run_id'],'device_'+key,'province',json.dumps({'month':month,'device':device},ensure_ascii=False),v['numerator'],v['denominator'],v['rate']))
-                for v in item[key+'_chart']:
-                    results.append((r['metric_run_id'],'device_'+key,'city',json.dumps({'month':month,'device':device,'city':v['city'],'business':item['business'] if key=='consumption' else '全部业务'},ensure_ascii=False),v['numerator'],v['denominator'],v['rate']))
+        if len({row[1:4] for row in results}) != len(results):
+            raise ValueError('终端利旧指标维度重复')
         c.executemany('''INSERT INTO result_terminal_reuse
             (metric_run_id,metric_code,dimension_type,dimension_value,numerator,denominator,metric_value)
             VALUES (?,?,?,?,?,?,?)''',results)

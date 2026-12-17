@@ -2,6 +2,7 @@
 import json
 
 TABLES = {
+    'orchestration_timeout_metrics': 'result_orchestration_timeout',
     'after_sales_complaint_metrics': 'result_after_sales_complaint',
     'qikuan_opening_metrics': 'result_qikuan_opening',
     'qikuan_activation_silence': 'result_qikuan_activation_silence',
@@ -34,6 +35,9 @@ FIELDS['orchestration_opening_metrics'] = {
     'city': 'city', 'county': 'county', 'product': 'product', 'stage': 'stage', 'field': 'source_field',
     'automatic_value': 'automatic_value',
 }
+FIELDS['orchestration_timeout_metrics'] = {key: key for key in (
+    'month', 'period_start', 'period_end', 'city', 'order_type', 'scope'
+)}
 FIELDS['terminal_recovery'] = {
     'sheet': 'sheet_name', 'table': 'summary_type', 'row_index': 'row_index',
     'column_index': 'column_index', 'label_column': 'label_column',

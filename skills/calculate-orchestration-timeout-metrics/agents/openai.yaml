@@ -1,0 +1,4 @@
+interface:
+  display_name: "编排售中工单超时指标计算"
+  short_description: "按自然月计算全省和各地市的专线开通、变更及整体超时指标"
+  default_prompt: "使用 $calculate-orchestration-timeout-metrics 计算指定月份的售中超时指标并核对省市结果。"

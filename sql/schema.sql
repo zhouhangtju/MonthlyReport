@@ -38,6 +38,12 @@ CREATE TABLE IF NOT EXISTS collection_run (
     KEY idx_collection_run_dataset_period (dataset_code, period_start, period_end, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS tr_source_query_range (
+    snapshot_id VARCHAR(64) PRIMARY KEY,
+    query_start VARCHAR(10) NOT NULL,
+    query_end VARCHAR(10) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS tr_source_snapshot (
     snapshot_id VARCHAR(64) PRIMARY KEY,
     dataset_code VARCHAR(80) NOT NULL,
@@ -1529,4 +1535,41 @@ CREATE TABLE IF NOT EXISTS `eoms_service_opening_order_version` (
     UNIQUE KEY uk_version_record_hash (source_record_id, row_hash),
     KEY idx_version_run (run_id),
     FOREIGN KEY (run_id) REFERENCES etl_run(run_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS intermediate_orchestration_timeout (
+    metric_run_id VARCHAR(80) NOT NULL,
+    `订单号` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
+    `主题` LONGTEXT,
+    `地市` LONGTEXT,
+    `区县名称` LONGTEXT,
+    `业务分类` LONGTEXT,
+    `业务类型` LONGTEXT,
+    `订单类型` LONGTEXT,
+    `订单状态` LONGTEXT,
+    `是否超时` LONGTEXT,
+    `是否撤单重录` LONGTEXT,
+    `首次考核超时时限` LONGTEXT,
+    `考核超时时限` LONGTEXT,
+    `工单报结时间` LONGTEXT,
+    `订单结束时间` LONGTEXT,
+    `订单状态-2` LONGTEXT,
+    `是否超时-2` LONGTEXT,
+    PRIMARY KEY (metric_run_id, 订单号),
+    FOREIGN KEY (metric_run_id) REFERENCES metric_run(metric_run_id)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `result_orchestration_timeout` (
+    result_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    metric_run_id VARCHAR(80) NOT NULL,
+    metric_code VARCHAR(120) NOT NULL,
+    dimension_type VARCHAR(120) NOT NULL,
+    dimension_value LONGTEXT NOT NULL,
+    dimension_value_hash CHAR(64) GENERATED ALWAYS AS (SHA2(dimension_value, 256)) STORED,
+    `month` VARCHAR(255) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(dimension_value, '$.month'))) STORED, `period_start` VARCHAR(255) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(dimension_value, '$.period_start'))) STORED, `period_end` VARCHAR(255) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(dimension_value, '$.period_end'))) STORED, `city` VARCHAR(255) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(dimension_value, '$.city'))) STORED, `order_type` VARCHAR(255) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(dimension_value, '$.order_type'))) STORED, `scope` VARCHAR(255) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(dimension_value, '$.scope'))) STORED,
+    numerator DOUBLE,
+    denominator DOUBLE,
+    metric_value DOUBLE,
+    UNIQUE KEY uk_result_dimension (metric_run_id, metric_code, dimension_type, dimension_value_hash),
+    FOREIGN KEY (metric_run_id) REFERENCES metric_run(metric_run_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
