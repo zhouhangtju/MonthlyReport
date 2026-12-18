@@ -1,24 +1,35 @@
 ---
 name: calculate-after-sales-complaint-metrics
-description: 计算月度售后专线投诉处理时长、SLA超时、原因TOP5及万投比，支持地市与标准区县存量递推、区县万投比及人工表比对。不用于重复投诉率或新装报障率。
+description: 按自然月或自定义日期计算售后专线投诉量、处理时长、SLA超时及原因TOP5，支持数据库、本地文件、自定义目录和指定地市。仅月报计算存量及万投比。不用于重复投诉率或新装报障率。
 ---
 
 # 售后投诉处理情况
 
-统一入口为 `metrics/complaint/after_sales_complaint_metrics.py`，投诉分析、存量递推、标准区县计算及分业务存量保存均在此文件。直接读取已入库的 `eoms_complaint`、`orch_opening`，每次必须计算万投比。
+统一入口为 `metrics/complaint/after_sales_complaint_metrics.py`，投诉分析、存量递推、标准区县计算及分业务存量保存均在此文件。取数与算数分开执行，算数不访问平台。
 
 ## 参数与前置数据
 
-确认年份和月份，统计自然月1日至月底。未说明年份且上下文无法确定时仅补问年份。先确认两类原始数据及成功采集批次完整覆盖目标月。其他指标已经取过且覆盖完整时直接算数，不重复采集。缺失EOMS投诉数据时调用 `collect-eoms-complaints`（`collector/eoms/fetch_complaints.py`）；缺失编排数据时调用 `collect-orchestration-opening`（`collector/orchestration/fetch_opening.py`），均显式指定目标月1日至月末。算数脚本本身不访问平台、不自动取数，不可用其他指标结果替代原始数据。
+- 月报使用 `--month YYYY-MM`，统计自然月。需要 EOMS 投诉工单、编排专线工单和上月全省存量基数。按月读取上月成功批次或显式提供 `--line-stock-baseline`。仅有文件且不连接数据库时须提供基准表并用 `--mode file`。
+- 自定义周期使用 `--start-date YYYY-MM-DD --end-date YYYY-MM-DD`，按派单时间含首尾两天，与 `--month` 互斥。即使恰好覆盖完整自然月，也只读取 EOMS 投诉工单，保留标准区县投诉量。万投比写 NULL，不读开拆、历史存量或历史万投比，不写存量表，不接受存量参数。
+- `--source database` 为默认值。自定义周期先核对有效采集批次完整覆盖。缺失时提示缺口，由用户决定是否另行取数。
+- `--source file` 默认读取 `data/raw/eoms/eoms_complaint/投诉工单_原始数据_YYYYMMDD-YYYYMMDD.xlsx`。月报还读取 `data/raw/orchestration/orch_opening/专线工单_YYYY-MM-DD_YYYY-MM-DD.xlsx`。支持整段、覆盖范围更大的文件和连续分片。
+- `--source-dir` 仅用于 file，填写取数时的 `--output-dir` 根目录。脚本会追加 `eoms_complaint` 或 `orch_opening` 子目录。月报自定义根目录须包含这两个子目录。算数自己的 `--output-dir` 只指定结果目录。
+- `--city 杭州` 或 `--city 杭州市` 按实际故障地址核验后筛选，仅输出本市及其标准区县。省级、地市独立运行共用同一入口。未指定地市时计算全省。
+- 取数入口仍为 `collector/eoms/fetch_complaints.py` 和 `collector/orchestration/fetch_opening.py`，使用起止日期。算数不自动补取。
+
+```powershell
+python metrics/complaint/after_sales_complaint_metrics.py --start-date 2026-10-28 --end-date 2026-11-03 --source database --city 杭州 --mode file
+python metrics/complaint/after_sales_complaint_metrics.py --start-date 2026-11-01 --end-date 2026-11-03 --source file --source-dir "D:\test_data" --city 杭州 --mode both
+```
 
 ## 固定口径
 
-- 先剔除客服流水号为空白的工单，再按“业务类别包含专线专网”关键字筛选，支持多级业务路径，不要求整列精确等于该词。统计浙江11地市，不额外限定工单状态。
+- 先剔除客服流水号为空白的工单，再按“业务类别包含专线专网”关键字筛选，支持多级业务路径，不要求整列精确等于该词。结单时间为空的工单剔除。统计浙江11地市，不额外限定工单状态。
 - 录入时间就是现有“派单时间”（接口createTime）。时长为“结单时间－派单时间”，按自然经过小时计算。
 - 全省及地市按有效工单加权平均，不对地市平均数求简单平均。时间缺失或倒置保留异常，不作为0小时参与平均。
 - 空保障等级按普通，AAA/AA/A/普通标准分别2/4/6/8小时。逐单严格大于标准才标为超时，不能用等级平均时长判断逐单SLA。
 - 原因取“完成建议”，只统计非空记录。关键词及12个分类直接维护在脚本，具体类别优先，每单只计入一类，多类命中及未匹配留审计记录。未匹配不能强行塞入“其他”。
-- 投诉量、时长、SLA按全省、地市及保障等级统计；原因分类仅统计全省。每次同时计算全省、地市和标准区县的存量及总体万投比；不计算分业务万投比。
+- 投诉量、时长、SLA按全省、地市及保障等级统计；原因分类按本次全省或指定地市范围统计。仅自然月计算相应范围的存量及总体万投比；不计算分业务万投比。
 
 ## 地市与原因复核
 
@@ -35,7 +46,9 @@ python metrics/complaint/after_sales_complaint_metrics.py --month 2026-12 --mode
 
 结果表为 `result_after_sales_complaint`，逐单依据在 `after_sales_complaint_audit`；批次状态在 `metric_run`。文件默认 `outputs/after_sales_complaint/售后投诉处理情况_YYYY-MM.json/.xlsx`。
 
-数据库或双存储模式下，另将逐业务存量保存到 `result_after_sales_line_stock_city` 和 `result_after_sales_line_stock_county` 两张数据库宽表，业务列对应人工存量表的地市/区县页，包含总计、地市其他专线及融合云PBX。地市视频监控合并行业视频MV，区县将行业视频MV单列、传输列名为电路出租。总计包含融合云PBX，其他专线是派生列，不重复计总计。辅助字段report_month、metric_run_id、row_type、display_order、quality_status用于追溯和查询；区县还保留地市键。按成功批次筛选并按display_order查询。只保存标准区县及其合计，未匹配、中心、省级记录仍在审计中，不能将区县总计强制改成全省总计。
+批次编码以 `after_sales_complaint_metrics` 为基础，自定义周期追加 `_custom`，指定地市再追加地市后缀如 `_杭州`。正式月报和存量递推只读取原全省月报编码。自定义周期按 metric_run 的 period_start、period_end 查询，审计月份为结束日期所在月。输出文件以起止日期代替月份，指定地市时追加地市后缀。
+
+自然月数据库或双存储模式下，另将逐业务存量保存到 `result_after_sales_line_stock_city` 和 `result_after_sales_line_stock_county` 两张数据库宽表，业务列对应人工存量表的地市/区县页，包含总计、地市其他专线及融合云PBX。地市视频监控合并行业视频MV，区县将行业视频MV单列、传输列名为电路出租。总计包含融合云PBX，其他专线是派生列，不重复计总计。辅助字段report_month、metric_run_id、row_type、display_order、quality_status用于追溯和查询；区县还保留地市键。按成功批次筛选并按display_order查询。只保存标准区县及其合计，未匹配、中心、省级记录仍在审计中，不能将区县总计强制改成全省总计。
 
 宽表实现已合并到主脚本，建表脚本 `sql/create_after_sales_line_stock_results.sql` 随入库自动执行。旧合计表继续保留；历史批次不会自动补宽表，需重跑本月算数。区县视频/MV明细从原始上月基数及已匹配开拆恢复，不能按比例拆分合计；若旧上月结果没有可追溯明细，需要补原始基数或先重算上月。成功批次将独立业务基数一并保存供后续月份使用。本次只调整数据库保存，不改变Excel导出格式，也不新增分业务万投比。
 
@@ -80,7 +93,7 @@ python metrics/complaint/after_sales_complaint_metrics.py --month 2026-12 --mode
 
 ## 标准区县结果
 
-标准区县计算已合并到统一主脚本，每次随总体万投比一同执行。
+标准区县计算已合并到统一主脚本，自然月随总体万投比一同执行，自定义周期仅统计标准区县投诉量并将万投比留空。
 
 - 默认读取项目 `metrics/terminal_recovery/区县信息汇总.xlsx`，以“地市+标准区县”为键。按映射表合并南湖/秀洲至嘉禾；历史县/市名称、钱塘新区等仅在能唯一匹配时规范化，不覆盖原始数据。
 - 上月基数及本月人工比对表需要区县数据。支持常规“地市/区县”两页格式，也支持编排明细工作簿中“存量专线数（地市）”及“月份区县存量”页的最终存量区块。禁止把开拆明细笔数当成月末存量。

@@ -1,42 +1,22 @@
 ---
 name: calculate-dedicated-line-repeat-complaint-rate
-description: 从 EOMS 政企投诉工单计算专线或专网重复投诉率，输出全省和地市结果及审计明细。用户提到专线重复投诉率、专网重复投诉率或1小时重复派单规则时使用。
+description: 从 EOMS 政企投诉工单计算专线或专网重复投诉率，支持月报、指定日期、数据库或本地文件、地市独立输出及故障地市核验。用户提到专线重复投诉率、专网重复投诉率或1小时重复派单规则时使用。
 ---
 
 # 专线/专网重复投诉率
 
-调用 `metrics/complaint/dedicated_line_repeat_complaint_rate.py`，读取数据库 `eoms_complaint`，按 `派单时间` 截取周期。
+使用统一算数入口，不自动采集。指定地市时仍须提供全省工单。按业务类别含“专线专网”、客服流水号非空、工单状态正常结束筛选，剔除重置鉴权码主题。分母按客户去重。全省分子按客户标识和政企市场后完整业务路径组成的重复 Key 计数。重保退单规则和相邻派单间隔不超过1小时的后一单仅影响分子。具体规则见 `metrics/complaint/dedicated_line_repeat_complaint_rate.README.md`。
 
-默认统计周期：用于月报 PPT 时，若用户只给出月报月份而未显式指定起止日期，本指标按月报月及前两个月的三个自然月计算。也就是 `end-date` 取月报月最后一天，`start-date` 取月报月往前数第 2 个月的第一天。例如绘制 2026 年 8 月汇报 PPT 时，默认使用 `2026-06-01` 至 `2026-08-31`，不是 8 月单月。
+## 执行与核验
 
-## 核心口径
-
-- 业务类别包含专线或专网，剔除 `isSelfbuild=1`。
-- 只保留状态为正常结束、已完成或完成的工单，剔除重置鉴权码主题。
-- 客户标识优先计费号码，并沿用附加报结信息和多文本字段提取 e55 的逻辑；仍为空用手机号。
-- Key 为 `客户标识|一级业务类别`，分母为全部唯一Key数。
-- 满足退单原因非空、重保班组且退单原因不含售中催单的记录整体剔除，同时影响分子和分母。
-- 同一Key相邻派单间隔不超过1小时的后一单仅从分子候选剔除。
-- 分子为处理后仍至少出现2次的重复Key数。
-
-## 执行
-
-```bash
-python3 metrics/complaint/dedicated_line_repeat_complaint_rate.py \
-  --start-date 2026-06-01 \
-  --end-date 2026-08-31 \
-  --mode both
+```powershell
+python metrics/complaint/dedicated_line_repeat_complaint_rate.py --month 2026-11 --mode both
+python metrics/complaint/dedicated_line_repeat_complaint_rate.py --start-date 2026-10-28 --end-date 2026-11-03 --city 杭州 --source file --source-dir "D:\test_data" --mode file
 ```
 
-## 验证
-
-- `metric_run` 成功，`result_dedicated_line_repeat_complaint` 有全省和地市结果。
-- `ads_metric_detail` 可区分分母、分子及剔除原因。
-- 不要求客服流水号非空，不把1小时规则作用到分母。
-- 默认文件为 `outputs/专线专网重复投诉率_起始日期_结束日期.json`。
-
-详细口径见 `metrics/complaint/dedicated_line_repeat_complaint_rate.README.md`。
-
-## Python 解释器
-
-若 `python3` 不可用，改用 `python` 执行本技能中的 Python 命令（包括安装依赖命令）；先确认该命令对应 Python 3.10 及以上且已安装项目依赖。Windows 已提供的 `py -3.11` 示例可保留。
+- 月报按当月及前两个月，11月对应9月1日至11月30日。起止日期须成对传入且与月份互斥，按派单时间含首尾日。仅在周期内判重。为兼容旧命令，完整连续三个自然月的起止日期也作为正式月报。
+- 默认 `--source database` 检查 EOMS 成功批次完整覆盖。使用 `--source file` 时，从取数的输出根目录（默认 data/raw/eoms）下的 `eoms_complaint/投诉工单_原始数据_YYYYMMDD-YYYYMMDD.xlsx` 读取全省原始工单。支持覆盖指定范围的文件或连续分片，缺口报错。仅文件来源允许指定 `--source-dir`。
+- 保留原有空地市补全。有效工单按售后投诉共用规则核验故障地点、A/Z端及实际故障地址。地址冲突时保留原归属并标记待复核。可重复指定 `--review-city 工单号 地市` 复核跨市工单，目标须为该工单的一端。
+- 全省统一判定重复 Key，再按核验地市分别对分子和分母的客户标识去重。指定 `--city 杭州` 或 `--city 杭州市` 后只保存本市结果和明细。地市分母为零时比率为空。
+- `--mode` 支持 file、database 和默认 both。默认 JSON 写入 `outputs/专线专网重复投诉率_开始日期_结束日期[后缀].json`，可用 `--output` 指定文件。JSON 含汇总与核验数量，逐单审计保存在数据库。
+- `metric_run.metric_code` 基础编码为 `dedicated_line_repeat_complaint_rate`，自定义周期追加 `_custom`，指定地市再追加如 `_杭州`。结果统一写入 `result_dedicated_line_repeat_complaint`，按 metric_run_id 关联 `ads_metric_detail`。分母明细保留所属地市、核验后地市、地市核验依据和地市待复核标记。

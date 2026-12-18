@@ -1,4 +1,4 @@
-"""月度售后投诉：投诉量、处理时长、SLA、原因、存量递推和地市/区县万投比。"""
+"""售后投诉（自然月或自定义周期）：投诉量、处理时长、SLA、原因、存量递推和地市/区县万投比。"""
 import argparse
 import calendar
 from collections import Counter, defaultdict
@@ -14,11 +14,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from metrics.installation.common import identifier, parse_time, text
 from storage.database import connect
+from metrics.complaint.fault_city import CITIES, ENDPOINT, resolve_fault_city
+from metrics.complaint.after_sales_sources import covered_runs, complaint_period, file_rows
 from storage.metric_results import insert_results
 
 OWNER = 'after_sales_complaint_metrics'
-VERSION = '1.6.2'
-CITIES = ('杭州', '嘉兴', '宁波', '温州', '金华', '绍兴', '湖州', '台州', '衢州', '丽水', '舟山')
+VERSION = '1.7.0'
+
 LEVELS = ('AAA', 'AA', 'A', '普通')
 SLA_HOURS = {'AAA': 2, 'AA': 4, 'A': 6, '普通': 8}
 # Specific user-side/network-side categories precede generic equipment faults.
@@ -86,84 +88,10 @@ def summary(details, city=None, level=None):
                 sla_exceeded_count=sum(row['sla_exceeded'] for row in assessed))
 
 
-LOCATION = re.compile(r'【故障地点[：:]?】\s*[：:]?\s*([^【]*)')
-ADDRESS_CITY = re.compile(r'^(?:浙江省)?@?(' + '|'.join(CITIES) + r')市')
-ENDPOINT = re.compile(r'([AZ])端[：:]?', re.I)
-
-
-FAULT_ADDRESS = re.compile(r'(?:实际)?故障(?:地址|地点)[】]?\s*(?:[:：]|为|在)\s*([^【\n，。；;]+)')
-
-
-def cross_city_evidence(source, row, parts):
-    """地址优先，缺少地址时仅在责任地市和现场班组区县共同指向一端时推断。"""
-    ends = {row['a_city'], row['z_city']}
-    addresses = {}
-    for field in ('结单意见', '附加报结信息', '附加说明', '处理备注', '投诉内容'):
-        for value in FAULT_ADDRESS.findall(text(source.get(field))):
-            value = ''.join(value.split())
-            sides = ENDPOINT.findall(value)
-            if len(sides) > 1:
-                continue
-            match = ADDRESS_CITY.match(ENDPOINT.sub('', value))
-            if match:
-                addresses[match[1]] = field
-            if sides and value.upper().startswith(sides[0].upper() + '端'):
-                addresses[row[sides[0].lower() + '_city']] = field
-    if addresses:
-        if len(addresses) == 1 and set(addresses) <= ends:
-            city, field = next(iter(addresses.items()))
-            return city, field + '明确故障地址', False
-        return None, '故障地址冲突或不在两端，保留所属地市', True
-    team = text(source.get('当前责任班组'))
-    last = text(source.get('最后处理班组'))
-    cities = {c for c in CITIES if c in team}
-    hits = set()
-    for side, segment in zip(parts[1::2], parts[2::2]):
-        area = re.match(r'^(?:浙江省)?@?(..市)@([^@]+)[区县市]@', segment)
-        if area and len(area[2]) >= 2 and last.startswith(area[2]):
-            hits.add(row[side.lower() + '_city'])
-    if len(hits) == 1 and hits == cities:
-        return next(iter(hits)), '责任班组地市与最后处理班组区县共同指向该端，待复核', True
-    return None, '故障地址未明确，保留所属地市', True
-
-
-def resolve_fault_city(row, source, reviews):
-    locations = LOCATION.findall(text(source.get('投诉内容')))
-    if not locations:
-        return
-    address = ''.join(locations[0].split())
-    row['fault_location'] = locations[0].strip()
-    parts = ENDPOINT.split(address)
-    if len(parts) == 1 and len(locations) == 1:
-        match = ADDRESS_CITY.match(address)
-        if match and len(set(re.findall('(' + '|'.join(CITIES) + ')市', address))) == 1:
-            if match[1] != row['city']:
-                row.update(city=match[1], city_status='故障地点明确指定地市')
-        return
-    for side, segment in zip(parts[1::2], parts[2::2]):
-        match = ADDRESS_CITY.match(segment)
-        if match:
-            row[side.lower() + '_city'] = match[1]
-    ends = {row['a_city'], row['z_city']}
-    if len(locations) == 1 and len(parts) == 5 and None not in ends and len(ends) == 1:
-        if row['city'] not in ends:
-            row.update(city=row['a_city'], city_status='两端同市')
-        return
-    row['city_review'] = True
-    row['city_status'] = '故障地点有歧义，保留所属地市'
-    if row['order_id'] in reviews:
-        target = reviews.pop(row['order_id'])
-        if len(locations) != 1 or len(parts) != 5 or target not in ends or target not in CITIES:
-            raise ValueError(f"复核地市与工单两端不符：{row['order_id']}")
-        row.update(city=target, city_review=False, city_status='按指定地市复核')
-    elif len(locations) == 1 and len(parts) == 5 and None not in ends:
-        target, reason, pending = cross_city_evidence(source, row, parts)
-        row.update(city=target or row['city'], city_review=pending, city_status=reason)
-
-
-def calculate(rows, month, source_runs=(), city_reviews=None):
+def calculate(rows, month, source_runs=(), city_reviews=None, *, period=None, city=None):
     reviews = dict(city_reviews or {})
-    start, end = bounds(month)
+    start, end = period or bounds(month)
+    scope = (city,) if city else CITIES
     details, quality = [], Counter()
     seen = set()
     for source in rows:
@@ -195,10 +123,14 @@ def calculate(rows, month, source_runs=(), city_reviews=None):
         elif not text(row['closing_time']):
             row['exclusion_reason'] = '结单时间为空'
         if row['exclusion_reason']:
+            if city and municipality != city:
+                continue
             quality[row['exclusion_reason']] += 1
             details.append(row)
             continue
         resolve_fault_city(row, source, reviews)
+        if city and row['city'] != city:
+            continue
         if row['city_review']:
             quality['地市待复核'] += 1
         if row['city'] != municipality:
@@ -240,10 +172,10 @@ def calculate(rows, month, source_runs=(), city_reviews=None):
         details.append(row)
     if reviews:
         raise ValueError(f'复核工单不在本期可复核范围：{sorted(reviews)}')
-    province = summary(details)
-    cities = [summary(details, city=city) for city in CITIES]
-    levels = [summary(details, level=level) for level in LEVELS]
-    city_levels = [summary(details, city=city, level=level) for city in CITIES for level in LEVELS]
+    province = None if city else summary(details)
+    cities = [summary(details, city=city) for city in scope]
+    city_levels = [summary(details, city=city, level=level) for city in scope for level in LEVELS]
+    levels = city_levels if city else [summary(details, level=level) for level in LEVELS]
     reason_counts = Counter(row['reason_category'] for row in details if row['in_scope'] and row['reason_category'])
     reasons = [dict(category=name, count=reason_counts[name],
                     share=reason_counts[name] / quality['原因样本'] if quality['原因样本'] else None)
@@ -251,9 +183,16 @@ def calculate(rows, month, source_runs=(), city_reviews=None):
     ranked = sorted((row for row in reasons if row['count']),
                     key=lambda row: (-row['count'], REASONS.index(row['category'])))
     results = []
-    for kind, summaries in [('province', [province]), ('city', cities), ('level', levels), ('city_level', city_levels)]:
+    base = {} if period else dict(month=month)
+    if city:
+        base['city'] = city
+        for item in reasons:
+            item['city'] = city
+    groups = [('city', cities), ('city_level', city_levels)] if city else [
+        ('province', [province]), ('city', cities), ('level', levels), ('city_level', city_levels)]
+    for kind, summaries in groups:
         for item in summaries:
-            dim = dict(month=month)
+            dim = dict(base)
             for key in ('city', 'level'):
                 if item[key] is not None:
                     dim[key] = item[key]
@@ -264,24 +203,29 @@ def calculate(rows, month, source_runs=(), city_reviews=None):
                 result('sla_evaluated_count', kind, dim, item['sla_evaluated_count']),
             ])
     for level in LEVELS:
-        results.append(result('sla_standard_hours', 'level', dict(month=month, level=level), SLA_HOURS[level]))
+        results.append(result('sla_standard_hours', 'city_level' if city else 'level', dict(base, level=level), SLA_HOURS[level]))
+    reason_kind = 'city_reason' if city else 'reason'
     for item in reasons:
-        results.append(result('reason_count', 'reason', dict(month=month, category=item['category']), item['count']))
-        results.append(result('reason_share', 'reason', dict(month=month, category=item['category']), item['count'], quality['原因样本']))
+        results.append(result('reason_count', reason_kind, dict(base, category=item['category']), item['count']))
+        results.append(result('reason_share', reason_kind, dict(base, category=item['category']), item['count'], quality['原因样本']))
     valid_cities = sorted((row for row in cities if row['average_hours'] is not None), key=lambda row: (row['average_hours'], CITIES.index(row['city'])))
     ranking = list(reversed(valid_cities))
-    average = province['average_hours']
+    average = (cities[0] if city else province)['average_hours']
     narrative = f'{int(month[-2:])}月全省投诉处理平均时长{average:.1f}小时。' if average is not None else f'{int(month[-2:])}月暂无有效投诉处理时长。'
-    if valid_cities:
+    if period or city:
+        label = f'{start}至{end}' if period else month
+        narrative = label + (city or '全省') + (f'投诉处理平均时长{average:.1f}小时。' if average is not None else '暂无有效投诉处理时长。')
+    if valid_cities and not city:
         shortest = valid_cities[0]
         longest = valid_cities[-1]
         narrative += f"{shortest['city']}处理时长最短为{shortest['average_hours']:.1f}小时，{longest['city']}最长为{longest['average_hours']:.1f}小时。"
     exceeded = [row for row in city_levels if row['sla_exceeded_count']]
     sla_text = '；'.join(f"{row['city']}有{row['sla_exceeded_count']}单{row['level']}等级专线未达到SLA处理时限要求" for row in exceeded)
-    return dict(metric_code=OWNER, metric_version=VERSION, report_month=month, period_start=start, period_end=end,
+    owner = OWNER + ('_custom' if period else '') + ('_' + city if city else '')
+    return dict(metric_code=owner, city=city, custom_period=bool(period), metric_version=VERSION, report_month=month, period_start=start, period_end=end,
                 source_runs=list(source_runs), rules=dict(entry_time='派单时间（接口createTime，即录入时间）',
                     end_time='结单时间', time_basis='自然经过小时', sla_hours=SLA_HOURS,
-                    city_reviews=dict(city_reviews or {}), reason_field='完成建议，未匹配时核对结单意见和附加报结信息', reason_rules=REASON_RULES, reason_order=REASONS,
+                    city_reviews={k:v for k,v in (city_reviews or {}).items() if not city or v == city}, reason_field='完成建议，未匹配时核对结单意见和附加报结信息', reason_rules=REASON_RULES, reason_order=REASONS,
                     scope='客服流水号非空，业务类别包含专线专网，浙江11地市，结单时间非空，不额外限定工单状态'),
                 province=province, cities=cities, levels=levels, city_levels=city_levels,
                 reasons=reasons, reason_top5=ranked[:5], quality=dict(quality), details=details,
@@ -289,11 +233,13 @@ def calculate(rows, month, source_runs=(), city_reviews=None):
                 city_ranking=ranking)
 
 
-def load_sources(month):
-    start, end = bounds(month)
+def load_sources(month, period=None):
+    start, end = period or bounds(month)
     with connect(None) as connection:
         connection.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
         connection.execute('START TRANSACTION WITH CONSISTENT SNAPSHOT')
+        if period:
+            return complaint_period(connection, start, end)
         rows = [dict(row) for row in connection.execute(
             'SELECT * FROM eoms_complaint WHERE `派单时间`>=? AND `派单时间`<DATE_ADD(?,INTERVAL 1 DAY) ORDER BY `工单号`', (start, end)).fetchall()]
         sources = [row['last_run_id'] for row in connection.execute(
@@ -308,20 +254,22 @@ def load_sources(month):
 def save_report(report):
     # This module uses the existing metric_run audit contract and only creates
     # its own tables, so unrelated legacy source layouts cannot block a run.
-    stock_tables = prepare_stock_tables(report)
+    stock_tables = prepare_stock_tables(report) if report.get('complaint_ratio') else None
     with connect(None) as connection:
         connection.executescript((ROOT / 'sql/create_after_sales_complaint_metrics.sql').read_text('utf-8'))
-        connection.executescript((ROOT / 'sql/create_after_sales_line_stock_results.sql').read_text('utf-8'))
+        if stock_tables:
+            connection.executescript((ROOT / 'sql/create_after_sales_line_stock_results.sql').read_text('utf-8'))
     run = 'after_sales_' + uuid.uuid4().hex
     now = datetime.now(timezone.utc).isoformat(timespec='seconds')
     with connect(None) as connection:
         connection.execute('INSERT INTO metric_run(metric_run_id,metric_code,metric_version,period_start,period_end,started_at,status,source_runs) VALUES (?,?,?,?,?,?,?,?)',
-                           (run, OWNER, VERSION, report['period_start'], report['period_end'], now, 'running', json.dumps(report['source_runs'])))
+                           (run, report['metric_code'], VERSION, report['period_start'], report['period_end'], now, 'running', json.dumps(report['source_runs'])))
     try:
         stored = dict(report, metric_run_id=run)
         with connect(None) as connection:
             insert_results(connection, OWNER, run, report['results'])
-            insert_stock_tables(connection, run, report['report_month'], stock_tables)
+            if stock_tables:
+                insert_stock_tables(connection, run, report['report_month'], stock_tables)
             connection.execute('INSERT INTO after_sales_complaint_audit(metric_run_id,report_month,result_json) VALUES (?,?,?)',
                                (run, report['report_month'], json.dumps(stored, ensure_ascii=False, allow_nan=False)))
             connection.execute('UPDATE metric_run SET finished_at=?,status=? WHERE metric_run_id=?', (datetime.now(timezone.utc).isoformat(timespec='seconds'), 'success', run))
@@ -497,21 +445,10 @@ def load_movements(month):
     with connect(None) as c:
         c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
         c.execute('START TRANSACTION WITH CONSISTENT SNAPSHOT')
-        runs = c.execute("SELECT run_id,period_start,period_end FROM etl_run WHERE dataset_code='orch_opening' AND status='success' AND rows_failed=0 "
-                         'AND period_end>=? AND period_start<=? AND NOT EXISTS '
-                         '(SELECT 1 FROM data_retention_purge p WHERE p.dataset_code=etl_run.dataset_code '
-                         'AND p.purged_at>=etl_run.started_at AND p.period_end>=etl_run.period_start AND p.period_start<=etl_run.period_end)', (start,last)).fetchall()
-        cursor = date.fromisoformat(start)
-        for r in sorted(runs, key=lambda r: str(r['period_start'])):
-            a, b = date.fromisoformat(str(r['period_start'])[:10]), date.fromisoformat(str(r['period_end'])[:10])
-            if a > cursor:
-                break
-            cursor = max(cursor, b + timedelta(days=1))
-        if cursor <= date.fromisoformat(last):
-            raise ValueError(f'{month}编排专线工单缺少完整月份成功取数记录，不能按已有部分数据计算')
+        runs = covered_runs(c, 'orch_opening', start, last)
         rows = [dict(r) for r in c.execute('SELECT `订单号`,`订单结束时间`,`订单状态`,`业务分类`,`业务类型`,`订单类型`,`地市`,`区县名称`,`主题`,`业务接入标准地址` '
                   'FROM orch_opening WHERE `订单结束时间`>=? AND `订单结束时间`<DATE_ADD(?,INTERVAL 1 DAY) ORDER BY `订单号`', (start,last)).fetchall()]
-    return rows, [r['run_id'] for r in runs]
+    return rows, runs
 
 
 def calculate_ratio(report, rows, baseline, aliases, source_runs=()):
@@ -519,7 +456,9 @@ def calculate_ratio(report, rows, baseline, aliases, source_runs=()):
     if baseline['month'] != previous_month(month):
         raise ValueError('必须使用紧邻上一个月的存量，禁止跨月借用')
     baseline = stock_in_scope(baseline)
-    moves = {c: {'开通': Counter(), '拆除': Counter()} for c in CITIES}
+    selected = report.get('city')
+    scope = (selected,) if selected else CITIES
+    moves = {c: {'开通': Counter(), '拆除': Counter()} for c in scope}
     quality, details, corrections, unresolved = Counter(), [], [], []
     seen = set()
     for row in rows:
@@ -540,6 +479,8 @@ def calculate_ratio(report, rows, baseline, aliases, source_runs=()):
         elif excluded(row.get('业务类型')):
             reason = '剔除指定业务类型'
         city, status = resolve_city(row.get('地市'), row.get('区县名称'), aliases)
+        if selected and city != selected:
+            continue
         item = dict(order_id=order, original_city=row.get('地市'), county=row.get('区县名称'),
                     city=city, city_status=status, business=row.get('业务类型'), order_type=row.get('订单类型'),
                     end_time=str(row.get('订单结束时间')), included=not reason, exclusion_reason=reason)
@@ -557,7 +498,7 @@ def calculate_ratio(report, rows, baseline, aliases, source_runs=()):
         raise ValueError('以下订单地市无法唯一纠正，拒绝发布不完整万投比：' + json.dumps(unresolved[:20], ensure_ascii=False))
     summary, closing = [], {}
     complaints = {r['city']: r['complaint_count'] for r in report['cities']}
-    for city in CITIES:
+    for city in scope:
         old = baseline['cities'][city]
         # 保留负数业务明细以便与人工表追溯，不强行清零；地市总存量不允许负数。
         products = dict(old['products'])
@@ -573,9 +514,12 @@ def calculate_ratio(report, rows, baseline, aliases, source_runs=()):
     province = {key: sum(r[key] for r in summary) for key in ('previous_stock', 'openings', 'removals', 'closing_stock', 'complaint_count')}
     province['city'] = None
     province['complaints_per_10000'] = province['complaint_count'] / province['closing_stock'] * 10000 if province['closing_stock'] else None
-    assert province['complaint_count'] == report['province']['complaint_count']
+    if selected:
+        province = None
+    else:
+        assert province['complaint_count'] == report['province']['complaint_count']
     results = []
-    for row in [province, *summary]:
+    for row in (summary if selected else [province, *summary]):
         dim = dict(month=month)
         if row['city']:
             dim['city'] = row['city']
@@ -594,9 +538,9 @@ def calculate_ratio(report, rows, baseline, aliases, source_runs=()):
                            unit='起/万条', formula='专线专网投诉工单数 / (上月存量 + 本月开通 - 本月拆除) * 10000'))
 
 
-def attach_ratio(report, baseline_file=None, mapping_file=None, comparison_file=None, complaint_rows=None, *, baseline_snapshot=None):
+def attach_ratio(report, baseline_file=None, mapping_file=None, comparison_file=None, complaint_rows=None, *, baseline_snapshot=None, movements=None):
     month = report['report_month']
-    rows, sources = load_movements(month)
+    rows, sources = movements if movements is not None else load_movements(month)
     if baseline_snapshot is None:
         baseline = load_previous_stock(month, baseline_file)
     else:
@@ -627,6 +571,25 @@ def attach_ratio(report, baseline_file=None, mapping_file=None, comparison_file=
             cities=[dict(city=r['city'], calculated=r['closing_stock'], manual=manual['cities'][r['city']]['stock'],
                          difference=r['closing_stock']-manual['cities'][r['city']]['stock']) for r in data['cities']],
             manual_province_stock=sum(r['stock'] for r in manual['cities'].values()))
+    if report.get('city'):
+        city = report['city']
+        # 保留本市基数和拆分业务所需源行，不在审计中保存其他地市的快照。
+        base = data['baseline']
+        scoped = dict(month=base['month'], cities={city:base['cities'][city]}, source=base.get('source'))
+        if base.get('county_business_stock'):
+            scoped.update(business_stock_version=base.get('business_stock_version'),
+                          county_business_stock={k:v for k,v in base['county_business_stock'].items() if v['city']==city})
+        elif 'county_source_rows' in base:
+            keys = {(r['original_county'],r.get('row')) for v in data['county_baseline'].values()
+                    for r in v.get('source_rows', [])}
+            scoped['county_source_rows'] = [r for r in base['county_source_rows']
+                                            if (r['county'],r.get('source_row')) in keys]
+        data['baseline'] = scoped
+        if comparison_file:
+            data['manual_comparison'].pop('manual_province_stock')
+            comparison = data['county_manual_comparison']
+            comparison['unmatched_manual'] = [r for r in comparison['unmatched_manual']
+                                              if city_name(r['original_city']) == city]
     report['complaint_ratio'] = data
     report['source_runs'] = sorted(set(report['source_runs']) | set(sources))
     report['results'].extend(data['results'])
@@ -772,37 +735,7 @@ def normalize_baseline(raw_rows, mapping):
     return grouped, audit
 
 
-def calculate_counties(report, ratio, complaint_rows, movement_rows, mapping, baseline_raw=None):
-    baseline = ratio['baseline']
-    if baseline_raw is None:
-        baseline_raw = baseline.get('county_source_rows')
-    if baseline_raw is not None:
-        previous, base_audit = normalize_baseline(baseline_raw, mapping)
-    else:
-        previous = baseline.get('counties')
-        base_audit = baseline.get('county_unmatched_baseline', [])
-        if not previous or baseline.get('county_rule_version') != COUNTY_RULE_VERSION:
-            raise ValueError('上月成功存量结果没有标准区县基数；请提供含区县页的上月人工存量表或先重算上月')
-        if {(r['city'],r['county']) for r in previous.values()} != mapping.standards:
-            raise ValueError('历史区县基数与当前映射范围不一致，请核对映射版本')
-    moves = {key: {'开通':Counter(),'拆除':Counter()} for key in previous}
-    movement_index = {text(r.get('订单号')):r for r in movement_rows}
-    unmatched_moves, movement_audit = [], []
-    for detail in ratio['details']:
-        if not detail['included']:
-            continue
-        source = movement_index[detail['order_id']]
-        city = detail['city']
-        pair, reason = mapping.resolve(city, source.get('区县名称'), (
-            ('原地市', source.get('地市') if city_name(source.get('地市')) not in CITIES else None, False),
-            ('业务接入标准地址', source.get('业务接入标准地址'), True), ('主题',source.get('主题'),True)))
-        item = dict(order_id=detail['order_id'], original_city=source.get('地市'), original_county=source.get('区县名称'),
-                    city=city, county=pair[1] if pair else None, order_type=source['订单类型'],business=source['业务类型'], mapping_reason=reason)
-        movement_audit.append(item)
-        if pair:
-            moves[pair[0]+'|'+pair[1]][source['订单类型']][product_name(source['业务类型'])] += 1
-        else:
-            unmatched_moves.append(item)
+def map_complaints(report, complaint_rows, mapping):
     complaint_index = {text(r.get('工单号')):r for r in complaint_rows}
     complaints, complaint_audit, unmatched_complaints = Counter(), [], []
     for detail in report['details']:
@@ -824,6 +757,44 @@ def calculate_counties(report, ratio, complaint_rows, movement_rows, mapping, ba
             complaints[pair[0]+'|'+pair[1]] += 1
         else:
             unmatched_complaints.append(item)
+    return complaints, complaint_audit, unmatched_complaints
+
+
+def calculate_counties(report, ratio, complaint_rows, movement_rows, mapping, baseline_raw=None):
+    baseline = ratio['baseline']
+    if baseline_raw is None:
+        baseline_raw = baseline.get('county_source_rows')
+    if baseline_raw is not None:
+        previous, base_audit = normalize_baseline(baseline_raw, mapping)
+    else:
+        previous = baseline.get('counties')
+        base_audit = baseline.get('county_unmatched_baseline', [])
+        if not previous or baseline.get('county_rule_version') != COUNTY_RULE_VERSION:
+            raise ValueError('上月成功存量结果没有标准区县基数；请提供含区县页的上月人工存量表或先重算上月')
+        if {(r['city'],r['county']) for r in previous.values()} != mapping.standards:
+            raise ValueError('历史区县基数与当前映射范围不一致，请核对映射版本')
+    if report.get('city'):
+        previous = {k:v for k,v in previous.items() if v['city']==report['city']}
+        base_audit = [r for r in base_audit if city_name(r.get('original_city'))==report['city']]
+    moves = {key: {'开通':Counter(),'拆除':Counter()} for key in previous}
+    movement_index = {text(r.get('订单号')):r for r in movement_rows}
+    unmatched_moves, movement_audit = [], []
+    for detail in ratio['details']:
+        if not detail['included']:
+            continue
+        source = movement_index[detail['order_id']]
+        city = detail['city']
+        pair, reason = mapping.resolve(city, source.get('区县名称'), (
+            ('原地市', source.get('地市') if city_name(source.get('地市')) not in CITIES else None, False),
+            ('业务接入标准地址', source.get('业务接入标准地址'), True), ('主题',source.get('主题'),True)))
+        item = dict(order_id=detail['order_id'], original_city=source.get('地市'), original_county=source.get('区县名称'),
+                    city=city, county=pair[1] if pair else None, order_type=source['订单类型'],business=source['业务类型'], mapping_reason=reason)
+        movement_audit.append(item)
+        if pair:
+            moves[pair[0]+'|'+pair[1]][source['订单类型']][product_name(source['业务类型'])] += 1
+        else:
+            unmatched_moves.append(item)
+    complaints, complaint_audit, unmatched_complaints = map_complaints(report, complaint_rows, mapping)
     summaries, closing, results = [], {}, []
     unmatched_complaint_cities = Counter(r['city'] for r in unmatched_complaints)
     unmatched_movement_cities = Counter(r['city'] for r in unmatched_moves)
@@ -986,19 +957,23 @@ def prepare_stock_tables(report):
     ratio['closing_stock']['business_stock_version'] = BUSINESS_VERSION
     city_rows = []
     for i,city in enumerate(CITY_ORDER,1):
+        if report.get('city') and city != report['city']:
+            continue
         row = ratio['closing_stock']['cities'][city]
         city_rows.append(wide_row(city,row['products'],CITY_COLUMNS,row['stock'],row_type='city',display_order=i,quality_status='已计算'))
     city_total = {c:sum(r[c] for r in city_rows) for c in CITY_COLUMNS}
-    city_rows.append(dict(地区='总计',row_type='total',display_order=1000000,quality_status='已计算',**city_total))
-    if city_total['总计'] != ratio['province']['closing_stock']:
-        raise ValueError('全省存量合计不符')
+    if not report.get('city'):
+        city_rows.append(dict(地区='总计',row_type='total',display_order=1000000,quality_status='已计算',**city_total))
+        if city_total['总计'] != ratio['province']['closing_stock']:
+            raise ValueError('全省存量合计不符')
     quality = {(r['city'],r['county']):r.get('quality_status','待核对') for r in ratio['counties']}
     county_rows = []
     for key,row in sorted(split.items(),key=lambda p:(p[1]['display_order'],p[0])):
         county_rows.append(wide_row(row['county'],row['products'],COUNTY_COLUMNS,row['stock'],
             地市=row['city'],row_type='county',display_order=row['display_order'],quality_status=quality[(row['city'],row['county'])]))
     county_total = {c:sum(r[c] for r in county_rows) for c in COUNTY_COLUMNS}
-    county_rows.append(dict(地区='总计',地市='',row_type='total',display_order=1000000,
+    if not report.get('city'):
+        county_rows.append(dict(地区='总计',地市='',row_type='total',display_order=1000000,
                            quality_status='待核对' if any(r['quality_status']=='待核对' for r in county_rows) else '已计算',**county_total))
     ratio['business_stock_database'] = dict(version=BUSINESS_VERSION,city_table='result_after_sales_line_stock_city',
         county_table='result_after_sales_line_stock_county',
@@ -1058,7 +1033,8 @@ HEADER_LABELS.update(complaint_mapping_complete='本市投诉区县映射完整'
 def export_excel(report, path):
     from openpyxl import Workbook
     wb = Workbook(write_only=True)
-    tables = [('全省地市汇总', [report['province'], *report['cities']]), ('等级汇总', report['levels']),
+    overview = report['cities'] if report.get('city') else [report['province'], *report['cities']]
+    tables = [('地市汇总' if report.get('city') else '全省地市汇总', overview), ('等级汇总', report['levels']),
               ('地市等级汇总', report['city_levels']), ('原因分类汇总', report['reasons']),
               ('SLA超时明细', [row for row in report['details'] if row['sla_exceeded']]),
               ('逐单计算明细', report['details']),
@@ -1067,9 +1043,11 @@ def export_excel(report, path):
     changes = [r for r in report['details'] if r['city_review'] or r['city_status'] != '所属地市']
     if changes:
         tables.append(('投诉地市修正及复核', changes))
+    if report.get('custom_period'):
+        tables.extend([('标准区县投诉量', report['counties']), ('区县投诉映射明细', report['county_complaint_audit'])])
     ratio = report.get('complaint_ratio')
     if ratio:
-        tables.extend([('万投比及存量递推', [ratio['province'], *ratio['cities']]),
+        tables.extend([('万投比及存量递推', ratio['cities'] if report.get('city') else [ratio['province'], *ratio['cities']]),
                        ('开拆取数及筛选明细', ratio['details']), ('地市纠正记录', ratio['corrections'])])
         if ratio.get('manual_comparison'):
             tables.append(('人工存量逐业务比对', ratio['manual_comparison']['details']))
@@ -1095,17 +1073,74 @@ def export_excel(report, path):
     wb.save(path)
 
 
-def run(month, mode='both', output_dir=None, line_stock_baseline=None,
-        line_stock_compare=None, city_mapping=None, city_reviews=None):
-    rows, sources = load_sources(month)
-    report = calculate(rows, month, sources, city_reviews)
-    attach_ratio(report, line_stock_baseline, city_mapping, line_stock_compare, complaint_rows=rows)
+def custom_counts(report, rows, mapping_file):
+    mapping = CountyMap.from_file(Path(mapping_file) if mapping_file else ROOT / 'metrics/terminal_recovery/区县信息汇总.xlsx')
+    counts, audit, unmatched = map_complaints(report, rows, mapping)
+    report.update(complaint_ratio=None, county_complaint_audit=audit, counties=[])
+    report['quality']['区县未匹配'] = len(unmatched)
+    for city, county in sorted(mapping.standards):
+        if report['city'] and city != report['city']:
+            continue
+        n = counts[city+'|'+county]
+        report['counties'].append(dict(city=city, county=county, complaint_count=n))
+        report['results'].append(result('complaint_count', 'county', dict(city=city, county=county), n))
+    for kind, items in [('province', [report['province']] if report['province'] else []),
+                        ('city', report['cities']), ('county', report['counties'])]:
+        for row in items:
+            row.update(complaints_per_10000=None, closing_stock=None)
+            dim = {key:row[key] for key in ('city','county') if row.get(key)}
+            report['results'].append(dict(metric_code='complaints_per_10000', dimension_type=kind,
+                                          dimension=dim, numerator=row['complaint_count'],
+                                          denominator=None, metric_value=None))
+
+
+def run(month=None, mode='both', output_dir=None, line_stock_baseline=None,
+        line_stock_compare=None, city_mapping=None, city_reviews=None, *,
+        start_date=None, end_date=None, source='database', source_dir=None, city=None):
+    if source not in ('database', 'file') or mode not in ('file','database','both'):
+        raise ValueError('无效的 --source 或 --mode')
+    if source_dir is not None and source != 'file':
+        raise ValueError('--source-dir 仅适用于 --source file')
+    if city is not None:
+        city = city_name(city)
+        if city not in CITIES:
+            raise ValueError('--city 必须为浙江11地市之一')
+    period = None
+    if month is not None:
+        if start_date is not None or end_date is not None:
+            raise ValueError('--month 与 --start-date、--end-date 互斥')
+        start, end = bounds(month)
+    else:
+        if not start_date or not end_date:
+            raise ValueError('请指定 --month 或同时指定 --start-date 和 --end-date')
+        start, end = date.fromisoformat(start_date).isoformat(), date.fromisoformat(end_date).isoformat()
+        if (start, end) != (start_date, end_date) or start > end:
+            raise ValueError('日期应为 YYYY-MM-DD，开始日期不能晚于结束日期')
+        if line_stock_baseline or line_stock_compare:
+            raise ValueError('自定义周期不使用存量参数')
+        period = (start, end)
+        month = end[:7]  # 仅用作审计表的月份索引，实际周期由 metric_run 记录
+    if source == 'file':
+        rows, sources = file_rows('eoms_complaint', start, end, source_dir)
+    else:
+        rows, sources = load_sources(month, period) if period else load_sources(month)
+    report = calculate(rows, month, sources, city_reviews, period=period, city=city)
+    report['source'] = source
+    if period:
+        custom_counts(report, rows, city_mapping)
+    else:
+        movements = file_rows('orch_opening', start, end, source_dir) if source == 'file' else None
+        attach_ratio(report, line_stock_baseline, city_mapping, line_stock_compare,
+                     complaint_rows=rows, movements=movements)
     report['source_snapshot_sha256'] = hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
     report['metric_run_id'] = save_report(report) if mode in ('database', 'both') else None
     if mode in ('file', 'both'):
         directory = Path(output_dir) if output_dir else ROOT / 'outputs/after_sales_complaint'
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f'售后投诉处理情况_{month}.json'
+        label = f'{start}_{end}' if period else month
+        if city:
+            label += '_' + city
+        path = directory / f'售后投诉处理情况_{label}.json'
         path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
         export_excel(report, path.with_suffix('.xlsx'))
         report['output_file'] = str(path.resolve())
@@ -1114,7 +1149,12 @@ def run(month, mode='both', output_dir=None, line_stock_baseline=None,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--month', required=True)
+    parser.add_argument('--month', help='自然月 YYYY-MM，计算存量和万投比')
+    parser.add_argument('--start-date', help='自定义开始日期 YYYY-MM-DD，跳过万投比')
+    parser.add_argument('--end-date', help='自定义结束日期 YYYY-MM-DD（含当天）')
+    parser.add_argument('--source', choices=('database','file'), default='database', help='原始工单来源')
+    parser.add_argument('--source-dir', type=Path, help='取数时的 --output-dir，仅用于 file 来源')
+    parser.add_argument('--city', help='按核验后的地市计算，例如杭州或杭州市')
     parser.add_argument('--mode', choices=('file', 'database', 'both'), default='both')
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--line-stock-baseline', type=Path, help='首次计算的上月11地市人工存量表')
@@ -1124,11 +1164,18 @@ def main():
     args = parser.parse_args()
     if len(dict(args.review_city)) != len(args.review_city):
         parser.error('复核工单号不能重复')
-    report = run(args.month, args.mode, args.output_dir,
-                 line_stock_baseline=args.line_stock_baseline,
-                 line_stock_compare=args.line_stock_compare, city_mapping=args.city_mapping,
-                 **(dict(city_reviews=dict(args.review_city)) if args.review_city else {}))
-    print(json.dumps({key: report.get(key) for key in ('metric_run_id', 'output_file', 'province', 'quality')}, ensure_ascii=False, indent=2))
+    options = {k:v for k,v in vars(args).items() if k in ('city','source_dir','start_date','end_date') and v is not None}
+    if args.source != 'database':
+        options['source'] = args.source
+    if args.review_city:
+        options['city_reviews'] = dict(args.review_city)
+    try:
+        report = run(args.month, args.mode, args.output_dir, line_stock_baseline=args.line_stock_baseline,
+                     line_stock_compare=args.line_stock_compare, city_mapping=args.city_mapping, **options)
+    except (ValueError, FileNotFoundError) as exc:
+        parser.error(str(exc))
+    summary_key = 'cities' if args.city else 'province'
+    print(json.dumps({key: report.get(key) for key in ('metric_run_id', 'output_file', summary_key, 'quality')}, ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

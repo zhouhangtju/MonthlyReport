@@ -5,10 +5,14 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import timedelta
+from calendar import monthrange
+from datetime import date, timedelta
 from pathlib import Path
 
-from metrics.installation.common import city, identifier, load_dataset, parse_time, period_bounds, result_row, save_metric, text, write_report
+from metrics.complaint.after_sales_sources import complaint_period, file_rows
+from storage.database import connect
+from metrics.complaint.fault_city import CITIES, resolve_fault_city
+from metrics.installation.common import city as normalize_city, identifier, load_dataset, parse_time, period_bounds, result_row, save_metric, text, write_report
 
 
 @dataclass(frozen=True)
@@ -20,7 +24,7 @@ class Profile:
     numerator_unit: str
 
 
-LINE = Profile("dedicated_line_repeat_complaint_rate", "1.7.0", "专线/专网重复投诉率", 1, "重复投诉Key")
+LINE = Profile("dedicated_line_repeat_complaint_rate", "1.8.0", "专线/专网重复投诉率", 1, "重复投诉Key")
 QLY = Profile("qianliyan_repeat_complaint_rate", "1.0.0", "千里眼重复投诉率", 24, "唯一客户标识")
 
 
@@ -66,7 +70,7 @@ def _extract_area(value: object) -> str:
 
 def enrich_location(row: dict[str, object]) -> tuple[str, str, bool]:
     """复制 export 千里眼脚本的区县提取和地市反推口径。"""
-    original_city = city(row.get("所属地市"))
+    original_city = normalize_city(row.get("所属地市"))
     area = AREA_NORMALIZE.get(text(row.get("所属区县")), text(row.get("所属区县")))
 
     # export 会让投诉内容中识别到的摄像头区县覆盖原区县。
@@ -167,7 +171,13 @@ def _exclude(row: dict[str, object], reason: str, target: list[dict[str, object]
     target.append(row)
 
 
-def calculate(rows: list[dict[str, object]], start: str, end: str, profile: Profile) -> dict[str, object]:
+def calculate(rows: list[dict[str, object]], start: str, end: str, profile: Profile, *,
+              selected_city=None, city_reviews=None) -> dict[str, object]:
+    reviews = dict(city_reviews or {})
+    if selected_city and selected_city not in CITIES:
+        raise ValueError("无效地市")
+    if profile != LINE and (selected_city or reviews):
+        raise ValueError("地市核验仅支持专线")
     start_time, end_time = period_bounds(start, end)
     denominator_rows: list[dict[str, object]] = []
     numerator_candidates: list[dict[str, object]] = []
@@ -177,6 +187,8 @@ def calculate(rows: list[dict[str, object]], start: str, end: str, profile: Prof
 
     for source in rows:
         row = dict(source)
+        if profile == LINE:
+            row["_source_record_id"] = text(row.get("工单号")) or row.get("_source_record_id")
         row["_dataset_code"] = "eoms_complaint"
         resolved_city, resolved_area, city_was_filled = enrich_location(row)
         row["_resolved_city"] = resolved_city
@@ -204,6 +216,15 @@ def calculate(rows: list[dict[str, object]], start: str, end: str, profile: Prof
         if not customer or not category:
             _exclude(row, "客户标识或业务类别为空", excluded_rows)
             continue
+        if profile == LINE:
+            audit = dict(order_id=row["_source_record_id"], city=resolved_city,
+                         city_review=False, city_status="地市补全" if city_was_filled else "所属地市",
+                         a_city=None, z_city=None, fault_location="")
+            resolve_fault_city(audit, row, reviews)
+            resolved_city = audit["city"]
+            row.update(_resolved_city=resolved_city, 核验后地市=resolved_city, 地市核验依据=audit["city_status"],
+                       地市待复核=audit["city_review"], 地市已补全=city_was_filled,
+                       A端地市=audit["a_city"], Z端地市=audit["z_city"])
         row["_customer"] = customer.lower() if profile == LINE else customer
         row["_category"] = category
         row["_repeat_key"] = f"{row['_customer']}|{category}"
@@ -217,6 +238,8 @@ def calculate(rows: list[dict[str, object]], start: str, end: str, profile: Prof
         else:
             numerator_candidates.append(row)
 
+    if reviews:
+        raise ValueError(f"复核工单不在本期可复核范围：{sorted(reviews)}")
     removed_dispatch: list[dict[str, object]] = []
     after_dispatch: list[dict[str, object]] = []
     by_key: dict[str, list[dict[str, object]]] = defaultdict(list)
@@ -238,6 +261,17 @@ def calculate(rows: list[dict[str, object]], start: str, end: str, profile: Prof
     repeat_counts = Counter(row["_repeat_key"] for row in after_dispatch)
     repeat_keys = {key for key, count in repeat_counts.items() if count >= 2}
     numerator_rows = [row for row in after_dispatch if row["_repeat_key"] in repeat_keys]
+    # 全省统一判重，再筛选本市明细。
+    if selected_city:
+        def scoped(items):
+            return [r for r in items if r["_resolved_city"] == selected_city]
+        denominator_rows = scoped(denominator_rows)
+        numerator_rows = scoped(numerator_rows)
+        excluded_rows = scoped(excluded_rows)
+        numerator_only_excluded = scoped(numerator_only_excluded)
+        removed_dispatch = scoped(removed_dispatch)
+        repeat_keys = {r["_repeat_key"] for r in numerator_rows}
+        location_filled_rows = sum(r["地市已补全"] for r in denominator_rows)
     denominator_customers = {row["_customer"] for row in denominator_rows}
     denominator_keys = {row["_repeat_key"] for row in denominator_rows}
     numerator = len(repeat_keys) if profile == LINE else len({row["_customer"] for row in numerator_rows})
@@ -251,6 +285,14 @@ def calculate(rows: list[dict[str, object]], start: str, end: str, profile: Prof
         city_numerator = len({row["_customer"] for row in city_repeat_rows})
         results.append(result_row(profile.metric_code, "city", {"city": city_name}, city_numerator, len(city_denominator)))
 
+    audit_counts = {}
+    if profile == LINE:
+        audit_counts = dict(city_review_rows=sum(r["地市待复核"] for r in denominator_rows),
+                            city_corrected_rows=sum(r["_city"] != normalize_city(r.get("所属地市")) and bool(normalize_city(r.get("所属地市")))
+                                                    for r in denominator_rows))
+    if selected_city:
+        results = results[1:] or [result_row(profile.metric_code, "city", {"city":selected_city}, 0, 0)]
+        numerator = results[0]["numerator"]
     return {
         "metric_code": profile.metric_code,
         "metric_version": profile.metric_version,
@@ -264,7 +306,8 @@ def calculate(rows: list[dict[str, object]], start: str, end: str, profile: Prof
             "customer_id": "计费号码优先，空时使用手机号码",
         },
         "quality": {
-            "raw_rows": len(rows),
+            **audit_counts,
+            "raw_rows": len(denominator_rows)+len(excluded_rows) if selected_city else len(rows),
             "denominator_rows": len(denominator_rows),
             "denominator_customers": len(denominator_customers),
             "denominator_keys": len(denominator_keys),
@@ -284,7 +327,63 @@ def calculate(rows: list[dict[str, object]], start: str, end: str, profile: Prof
     }
 
 
+def monthly_period(month):
+    last = date.fromisoformat(month+"-01")
+    if last.isoformat()[:7] != month:
+        raise ValueError("月份格式必须为 YYYY-MM")
+    first = (last - timedelta(days=1)).replace(day=1)
+    first = (first - timedelta(days=1)).replace(day=1)
+    return first.isoformat(), last.replace(day=monthrange(last.year,last.month)[1]).isoformat()
+
+
+def run_line(*, month=None, start_date=None, end_date=None, source="database", source_dir=None,
+        city=None, mode="both", output=None, database=None, city_reviews=None):
+    if month is not None:
+        if start_date is not None or end_date is not None:
+            raise ValueError("--month 与起止日期互斥")
+        start, end = monthly_period(month)
+    else:
+        start, end = start_date, end_date
+        if not start or not end or start > end or any(date.fromisoformat(v).isoformat()!=v for v in (start,end)):
+            raise ValueError("请指定月份或完整起止日期 YYYY-MM-DD，开始日期不能晚于结束日期")
+    if mode not in ("file","database","both"):
+        raise ValueError("无效的 --mode")
+    if source_dir is not None and source != "file":
+        raise ValueError("--source-dir 仅适用于 --source file")
+    if city is not None:
+        city = normalize_city(city)
+        if city not in CITIES:
+            raise ValueError("--city 必须为浙江11地市之一")
+    if source == "file":
+        rows, sources = file_rows("eoms_complaint", start, end, source_dir, repeat=True)
+    elif source == "database":
+        with connect(database) as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            conn.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+            rows, sources = complaint_period(conn, start, end)
+    else:
+        raise ValueError("无效的 --source")
+    report = calculate(rows, start, end, LINE, selected_city=city, city_reviews=city_reviews)
+    # 兼容旧版显式指定三个月起止日期的正式月报命令。
+    custom = (start,end) != monthly_period(end[:7])
+    suffix = ("_custom" if custom else "") + ("_"+city if city else "")
+    report.update(metric_code=LINE.metric_code+suffix, source=source, source_runs=sources,
+                  city=city, custom_period=custom, metric_run_id=None, output_file=None)
+    report["rules"].update(city_numerator_unit="唯一重复客户标识", repeat_scope="全省判定后按核验地市汇总")
+    if city:
+        report["rules"]["numerator_unit"] = "唯一重复客户标识"
+    if mode in ("database","both"):
+        report["metric_run_id"] = save_metric(database, report, sources, details=report["details"],
+                                               result_owner=LINE.metric_code, dataset_codes=("eoms_complaint",))
+    if mode in ("file","both"):
+        path = Path(output) if output else Path("outputs") / f"专线专网重复投诉率_{start}_{end}{suffix}.json"
+        report["output_file"] = write_report(report, path)
+    return report
+
+
 def run_metric(profile: Profile, database: Path, start: str, end: str, mode: str, output: Path | None) -> dict[str, object]:
+    if profile == LINE:
+        return run_line(start_date=start, end_date=end, database=database, mode=mode, output=output)
     if mode not in {"file", "database", "both"}:
         raise ValueError("mode 必须是 file、database 或 both")
     database = database.expanduser().resolve() if database is not None else None

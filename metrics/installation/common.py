@@ -79,8 +79,13 @@ def save_metric(
     source_runs: list[str],
     *,
     details: dict[str, list[dict[str, object]]] | None = None,
+    result_owner: str | None = None,
+    dataset_codes=None,
 ) -> str:
-    initialize(database)
+    if dataset_codes is None:
+        initialize(database)
+    else:
+        initialize(database, dataset_codes=dataset_codes)
     run_id = f"metric_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with connect(database) as connection:
@@ -92,7 +97,7 @@ def save_metric(
         )
     try:
         with connect(database) as connection:
-            insert_results(connection, report["metric_code"], run_id, report["results"])
+            insert_results(connection, result_owner or report["metric_code"], run_id, report["results"])
             scope = json.dumps({"period_start": report["period_start"], "period_end": report["period_end"]}, ensure_ascii=False, sort_keys=True)
             for role, records in (details or {}).items():
                 for row in records:
